@@ -6847,7 +6847,7 @@ function configSanityIssues ()
         }
     };
     boolKeys (CONFIG_RAW, 'config.json', ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS', 'owner_mail_in_log_channel']);
-    boolKeys (MUSIC_CFG, 'MUSIC', ['normalize', 'skip_absent_author', 'cache', 'cache_keep_played', 'queue_check']);
+    boolKeys (MUSIC_CFG, 'MUSIC', ['normalize', 'cache', 'cache_keep_played', 'queue_check']);
     for (let server in SERVERS)
     {
         const s = (SERVERS[server] && typeof SERVERS[server] === 'object') ? SERVERS[server] : {};
@@ -6995,7 +6995,7 @@ const CONFIG_ORDER = {
         ['proxy', 'doh', 'dpi_heal', 'dns_help', 'cookies_file', 'cookies_from_browser'],
         ['ytdlp_auto_update', 'ytdlp_update_after_fails', 'ytdlp_check_days', 'ytdlp_update_days'],
         ['normalize', 'filter'],
-        ['channel_status', 'skip_absent_author'],
+        ['channel_status'],
         ['cache', 'cache_dir', 'cache_short_max_minutes', 'cache_long_sets', 'cache_max_mb', 'cache_keep_played'],
         ['queue_check', 'queue_check_depth', 'queue_check_gap_ms'],
         ['queue_live_ms', 'history_len', 'history_tracks', 'playlist_max'],
@@ -7557,7 +7557,6 @@ function routeUseClear (guildId) { if (guildId !== undefined && guildId !== null
 const MUSIC_NORMALIZE = MUSIC_CFG.normalize !== false;
 const MUSIC_NORMALIZE_FILTER = MUSIC_CFG.filter || 'loudnorm=I=-16:TP=-1.5:LRA=11';
 const MUSIC_CHANNEL_STATUS = MUSIC_CFG.channel_status === true;
-const MUSIC_SKIP_ABSENT = MUSIC_CFG.skip_absent_author !== false;
 const MUSIC_QUEUE_CHECK = MUSIC_CFG.queue_check !== false;
 const QUEUE_CHECK_DEPTH = Math.max (0, Math.min (200,
     Math.round (Number (MUSIC_CFG.queue_check_depth === undefined ? 20 : MUSIC_CFG.queue_check_depth) || 0)));
@@ -11992,8 +11991,6 @@ function musicOf (guildId)
             savedChannelId: null,
             pending: false,
             leftByUser: false,
-            pausedByNobody: false,
-            playedToSomeone: false,
             streamRetries: 0,
             skipRequested: false,
             startedAtSec: 0,
@@ -14162,7 +14159,6 @@ function configCli ()
     row ('ytdlp_update_days', YTDLP_UPDATE_DAYS
         ? YTDLP_UPDATE_DAYS + ' ' + plural (YTDLP_UPDATE_DAYS, 'день', 'дня', 'дней') + ' (обновляю сам)'
         : '0 (только по ошибкам загрузки)', hasM ('ytdlp_update_days') ? 'config.json' : 'по умолчанию (30)');
-    row ('skip_absent_author', YN (MUSIC_SKIP_ABSENT), hasM ('skip_absent_author') ? 'config.json' : 'по умолчанию (да)');
     row ('cache (диск)', YN (MUSIC_CACHE), hasM ('cache') ? 'config.json' : 'по умолчанию (вкл)');
     row ('cache_dir', MUSIC_CACHE_DIR, hasM ('cache_dir') ? 'config.json' : 'по умолчанию (music_cache)');
     row ('cache_short_max_minutes', Math.round (MUSIC_CACHE_SHORT_MAX_SEC / 60) + ' мин',
@@ -14465,20 +14461,18 @@ function pickAuthorChannel (guildId, curChId)
     return null;
 }
 
-// v2.205 -- из пустоты возвращаюсь не только в ту комнату, где оборвалась связь: за ночь она может опустеть,
-// а слушатели будут в другой. Так вышло 03.12: в «@💙Лапуля💛» осталось никого, и бот простоял вне голоса
-// с 04:47 до самого /join, хотя lapulya666 с 05:11 была в «🎵…». Смотрю так: прошлая комната (если в ней есть
-// люди), потом комната автора играющего трека, потом любая комната гильдии, где слушают (где людей больше).
-// AFK-комнату не трогаю: там сидят не слушать, а отходить.
+// v2.207 -- возвращаюсь туда, где бота оставили, даже если там сейчас тихо: музыка играет дальше, пока не
+// кончится очередь (человек мог временно отключиться). Если той комнаты больше нет -- к автору трека, потом
+// в любую комнату гильдии, где слушают. AFK-комнату не трогаю: там сидят не слушать, а отходить.
 function pickRejoinChannel (guildId)
 {
     const m = $music[guildId];
     const guild = client.guilds.cache.get (guildId);
     if (!m || !guild || !guild.channels || !guild.channels.cache) return null;
-    const aloud = ch => !!ch && (!ch.isVoiceBased || ch.isVoiceBased ()) && ch.id !== guild.afkChannelId &&
-        humansInChannel (guildId, ch.id) > 0;
+    const voiceOk = ch => !!ch && (!ch.isVoiceBased || ch.isVoiceBased ()) && ch.id !== guild.afkChannelId;
+    const aloud = ch => voiceOk (ch) && humansInChannel (guildId, ch.id) > 0;
     const saved = m.savedChannelId ? guild.channels.cache.get (m.savedChannelId) : null;
-    if (aloud (saved)) return saved;
+    if (voiceOk (saved)) return saved;
     const aCh = authorVoiceId (guildId, m.current || m.seekTrack || null);
     const a = aCh ? guild.channels.cache.get (aCh) : null;
     if (aloud (a)) return a;
@@ -14491,54 +14485,6 @@ function pickRejoinChannel (guildId)
         if (n > bestN) { best = ch; bestN = n; }
     }
     return best;
-}
-
-function followTrackAuthor (guildId, track)
-{
-    const m = musicOf (guildId);
-    if (!m.connection) return null;
-    if (m.leaving) return null;
-    if (Date.now () - (m.justJoinedAt || 0) < 5000) return null;
-    const chId = authorVoiceId (guildId, track);
-    if (!chId) return null;
-    if (m.connection.joinConfig && m.connection.joinConfig.channelId === chId) return null;
-    const here = m.connection.joinConfig ? m.connection.joinConfig.channelId : null;
-    if (here)
-    {
-        const g0 = client.guilds.cache.get (guildId);
-        let others = 0;
-        if (g0)
-            for (const vs of g0.voiceStates.cache.values ())
-                if (vs.channelId === here && vs.id !== (client.user && client.user.id) &&
-                    String (vs.id) !== String (track.byId || '') && !voiceIsBot (g0, vs)) others++;
-        if (others > 0)
-        {
-            const hereCh = client.channels.cache.get (here);
-            console.log ('[' + (d()) + '] [music] остаюсь в «' + (hereCh ? hereCh.name : here) + '»: там ещё ' + others +
-                ' ' + plural (others, 'слушатель', 'слушателя', 'слушателей') + ', а автор трека (' +
-                (track.byName || track.byId) + ') слушает в другой комнате -- уйду, когда они уйдут (или по /join)');
-            return null;
-        }
-    }
-    const guild = client.guilds.cache.get (guildId);
-    const ch = client.channels.cache.get (chId) ||
-        (guild && guild.channels && guild.channels.cache ? guild.channels.cache.get (chId) : null);
-    if (!ch) return null;
-    const who = track.byName || '<@' + track.byId + '>';
-    try
-    {
-        joinVoice (guildId, ch, guild, 'автор трека ' + who + ' слушает здесь');
-        m.savedChannelId = ch.id;
-        if (ch.type === ChannelType.GuildStageVoice)
-            console.log ('[' + (d()) + '] [music] «' + ch.name + '» -- Stage-канал: чтобы музыку было слышно, ' +
-                'Stage Moderator должен сделать бота спикером');
-        return ch.name;
-    }
-    catch (e)
-    {
-        console.error ('[music] к автору трека не переехал: ' + oneLine (e.message));
-        return null;
-    }
 }
 
 function streamEndedEarly (track, at, startedAt = 0)
@@ -14586,12 +14532,10 @@ function musicNetStall (guildId, track, at, e)
     w.nextAt = Date.now () + Math.min (NET_WAIT_MAX_MS,
         NET_WAIT_MS * Math.pow (2, Math.min (3, Math.max (0, w.tries - 1))));
     const chId = m.connection ? m.connection.joinConfig.channelId : m.savedChannelId;
-    const heard = !!(chId && humansInChannel (guildId, chId) > 0);
     if (w.tries === 1)
         console.error ('[' + (d()) + '] [music] сеть/прокси не отвечает (' + why + ') -- ' +
             (track ? 'держу «' + (track.title || 'трек') + '»' + (pos ? ' на ' + fmtDur (pos) : '') + ' и ' : '') +
             'очередь не трогаю: пробую снова, как только связь вернётся' +
-            (heard ? '' : ' (слушателей нет -- молчу, пока кто-нибудь не зайдёт)') +
             (dnsCache.ok === false ? ' [DIRECT не пробую: youtube.com локально не резолвится]'
                 : (directProbeCache.ok === false ? ' [и прямой путь не отвечает: ' +
                     (directProbeCache.why || 'нет ответа') + ' -- проверь обход блокировки (zapret/VPN) или прокси]' : '')));
@@ -14735,14 +14679,9 @@ async function playNext (guildId)
         m.playedMs = 0;
         m.playingSince = null;
         m.streamRetries = 0;
-        m.pausedByNobody = false;
-        if (m.playedToSomeone)
-        {
-            console.log ('[' + (d()) + '] [music] очередь доиграна до конца -- вычеркиваю её из памяти');
-            m.playedToSomeone = false;
-            await clearMusicState (guildId);
-            queueMsgFinish (guildId).catch (() => {});   // живая /queue закрывается сразу, а не через полминуты
-        }
+        console.log ('[' + (d()) + '] [music] очередь доиграна до конца -- вычеркиваю её из памяти');
+        await clearMusicState (guildId);
+        queueMsgFinish (guildId).catch (() => {});   // живая /queue закрывается сразу, а не через полминуты
         scheduleVoiceStatus (guildId);
         schedulePresence ();
         return;
@@ -14762,7 +14701,6 @@ async function playNext (guildId)
     if (m.seekTrack !== m.tracks[0]) m.streamRetries = 0;
     let track = m.tracks.shift ();
     m.current = track;
-    followTrackAuthor (guildId, track);
     const seekFrom = seekWantOf (m, track);
     const fromPreload = !!(m.preload && m.preload.track === track && !seekFrom);
     const fromDisk = !!(MUSIC_CACHE && !track.isLive && cacheFind (track));
@@ -14895,7 +14833,6 @@ async function playNext (guildId)
         m.startedAtSec = startedAt;
         m.startedFromSeek = startedAt >= 1;
         m.partFile = partFile;
-        m.pausedByNobody = false;
         wireStreamErrors (m, track, resource, viaProxy, guildId);
         m.streamHandle = handle;
         m.player.play (resource);
@@ -14929,8 +14866,6 @@ async function playNext (guildId)
         if (!fromPart) startLongDownload (guildId, track);
         startPreload (guildId);
         cacheDropUnused ();
-        const chId = m.connection ? m.connection.joinConfig.channelId : null;
-        if (chId && humansInChannel (guildId, chId)) m.playedToSomeone = true;
         saveMusicState (guildId);
         checkListeners (guildId);
     }
@@ -15309,12 +15244,8 @@ function voiceStatusText (guildId)
     const chId = m.connection.joinConfig.channelId;
     const people = humansInChannel (guildId, chId);
     let parts = [];
-    if (m.pausedByNobody && m.current)
-        parts.push ('😴 нет слушателей: ' + (m.current.title || 'трек') +
-            (m.current.isLive ? '' : ' — ' + fmtDur (m.current.duration)));
-    else
-        parts.push (nowPlayingLine (m.current, m.player.state.status === AudioPlayerStatus.Paused) ||
-            '😴 музыка не играет');
+    parts.push (nowPlayingLine (m.current, m.player.state.status === AudioPlayerStatus.Paused) ||
+        '😴 музыка не играет');
     parts.push ('📜 очередь: ' + (m.tracks.length ? m.tracks.length : '—'));
     parts.push ('🎧 в канале: ' + people);
     if (m.since) parts.push ('⏱ бот тут: ' + fmtAgo (Date.now () - m.since));
@@ -15595,9 +15526,9 @@ const musicNetTick = setInterval
                                 m.netWait.rejoinLogged = true;
                                 m.netWait.toId = ch.id;
                                 const was = before && before !== ch.id ? (client.channels.cache.get (before) || null) : null;
-                                console.log ('[' + (d()) + '] [music] меня нет в голосовом, а в «' + ch.name +
-                                    '» есть слушатели -- возвращаюсь сам' + (was
-                                        ? ' (в прошлой комнате «' + was.name + '» никого)' : ''));
+                                console.log ('[' + (d()) + '] [music] меня нет в голосовом -- возвращаюсь в «' +
+                                    ch.name + '» сам, как только связь ответит (место в треке и очередь помню)' +
+                                    (was ? ' (вместо «' + was.name + '»)' : ''));
                             }
                             voiceOutageAttempt (g);              // счёт обрывов: попытка возврата
                             startRestored (g, ch, guild);
@@ -15607,7 +15538,7 @@ const musicNetTick = setInterval
                     if (!m.connection) continue;
                 }
                 const chId = m.connection ? m.connection.joinConfig.channelId : m.savedChannelId;
-                if (!m.connection || !chId || humansInChannel (g, chId) <= 0) continue;
+                if (!m.connection || !chId) continue;      // люди в комнате не нужны: музыка идёт и без них
                 const ready = await netRouteAnswers ();
                 const justCame = ready && !m.netWait.up;
                 m.netWait.up = ready;
@@ -15814,7 +15745,7 @@ function mediaWatchRun (now)
     for (const g of Object.keys ($music))
     {
         const m = $music[g];
-        if (!m || !m.connection || !m.current || m.pausedByNobody || m.leaving || voiceRealBusy) continue;
+        if (!m || !m.connection || !m.current || m.leaving || voiceRealBusy) continue;
         const st = m.connection.state;
         if (!st || st.status !== VoiceConnectionStatus.Ready) continue;
         const v = mediaProbeState (m, now);
@@ -15991,7 +15922,7 @@ function daveTroubleAt (dave, seen, now, keyWaitMs)
 function daveWatchMembers (server, oldState, newState)
 {
     const m = $music[server];
-    if (!m || !m.connection || !m.current || m.pausedByNobody || m.leaving) return;
+    if (!m || !m.connection || !m.current || m.leaving) return;
     const chId = (m.connection.joinConfig && m.connection.joinConfig.channelId) || m.savedChannelId;
     if (!chId) return;
     const was = oldState.channelId === chId, nowHere = newState.channelId === chId;
@@ -16330,7 +16261,7 @@ function daveWatchRun (now)
     {
         const m = $music[g];
         if (!m) continue;
-        const live = !!(m.connection && m.current && !m.pausedByNobody && !m.leaving && !voiceRealBusy);
+        const live = !!(m.connection && m.current && !m.leaving && !voiceRealBusy);
         if (!live)
         {
             // звук не идёт -- счёт открытых кадров и расхождений не коплю через паузу
@@ -18493,8 +18424,6 @@ function queueWipe (guildId)
     m.seekTrack = null;
     m.seekSec = 0;
     m.pending = false;
-    m.pausedByNobody = false;
-    m.playedToSomeone = false;
     m.playedMs = 0;
     m.playingSince = null;
     longDownloadPrune (m);
@@ -19575,12 +19504,11 @@ function queueHeadText (m)
         const way = playWayShort (m, m.guildId);
         return '🎵 **Сейчас (№0):** ' + (m.current.isLive ? '🔴 ' : '') + '**' + (m.current.title || 'трек') + '**' + pos +
             byLabel (m.current) + repeatMark (m, m.current) +
-            (way ? ' · ▶ ' + way : '') +
-            (m.pausedByNobody ? ' _(пауза: нет слушателей)_' : '');
+            (way ? ' · ▶ ' + way : '');
     }
     if (m.pending && m.tracks.length)
-        return '⏸ Музыка ждёт слушателя -- зайди в голосовой канал, и я начну с того же места' +
-            (m.connection ? '' : ' (или позови `/join`)');
+        return '⏸ Музыка на паузе -- очередь помню, продолжу с того же места' +
+            (m.connection ? '' : ' (вернусь сам; можно позвать `/join`)');
     return '🎵 **Сейчас:** —';
 }
 
@@ -19652,9 +19580,7 @@ function nowPlayingText (m, guildId, viewerId)
     else
         lines.push (QSMALL + 'позиция ' + fmtDur (at) + ' (длительность неизвестна)');
     if (paused)
-        lines.push (QSMALL + (m.pausedByNobody
-            ? 'пауза: в канале нет живых слушателей -- зайди, и я продолжу'
-            : 'пауза по просьбе человека: /resume продолжит'));
+        lines.push (QSMALL + 'пауза по просьбе человека: /resume продолжит');
     lines.push (QSMALL + '👤 поставил: ' + byNameOf (t) + (t.addIn ? ' · в <#' + t.addIn + '>' : ''));
     const chId = (m.connection && m.connection.joinConfig) ? m.connection.joinConfig.channelId : null;
     const ch = chId ? client.channels.cache.get (chId) : null;
@@ -19975,31 +19901,21 @@ async function resumeMusic (server)
             console.log ('[' + (d()) + '] [music] очередь с прошлого раза на месте (выходили по /leave) -- ' + where + '; продолжу по /join');
             return;
         }
-        if (!ch || !await humansInChannelChecked (server, ch.id))
+        if (!ch)
         {
-            const found = pickAuthorChannel (server, ch ? ch.id : null);
+            // v2.207 -- комнаты из прошлого запуска больше нет: ищу автора трека, иначе жду /join.
+            // Слушатели в прошлой комнате не нужны -- музыка играет дальше и в пустой.
+            const found = pickAuthorChannel (server, null);
             if (found)
             {
-                console.log ('[' + (d()) + '] [music] ' +
-                    (ch ? 'в «' + ch.name + '» слушателей нет' : 'канала из прошлого запуска нет') +
-                    ' -- иду туда, где слушает автор трека (' +
-                    (found.track.byName || u (found.track.byId)) + '): «' + found.ch.name + '» (' + where + ')');
+                console.log ('[' + (d()) + '] [music] канала из прошлого запуска нет -- иду в «' + found.ch.name +
+                    '» (там автор трека ' + (found.track.byName || u (found.track.byId)) + '; ' + where + ')');
                 m.savedChannelId = found.ch.id;
                 startRestored (server, found.ch, guild);
                 return;
             }
-            if (!ch)
-            {
-                console.log ('[' + (d()) + '] [music] канала из прошлого запуска нет и автора трека нет ' +
-                    'в голосовом -- жду захода человека или /join: ' + where);
-                return;
-            }
-            console.log ('[' + (d()) + '] [music] зашёл в «' + ch.name + '» и МОЛЧУ: живых слушателей нет, ' +
-                'играть не для кого -- очередь и место помню (' + where + '); начну, как только кто-то войдёт ' +
-                '(или /join, когда надо)');
-            scheduleVoiceStatus (server, true);
-            schedulePresence (true);
-            saveMusicState (server);
+            console.log ('[' + (d()) + '] [music] канала из прошлого запуска нет и автора трека нет ' +
+                'в голосовом -- жду захода человека или /join: ' + where);
             return;
         }
         startRestored (server, ch, guild);
@@ -20019,22 +19935,7 @@ function startRestored (server, ch, guild)
     if (!joinVoice (server, ch, guild) || !m.connection) return;
     m.savedChannelId = ch.id;
     voiceOutageFinish (server, true);                    // счёт обрывов: вернулся сам
-    if (!humansInChannel (server, ch.id))
-    {
-        m.pending = true;
-        m.leftByUser = false;
-        console.log ('[' + (d()) + '] [music] в «' + ch.name + '» никого -- играть не для кого: ' +
-            'стою и жду слушателя (помню: ' + where + '), начну с того же места');
-        if (m.netDownToldAt)
-        {
-            m.netDownToldAt = 0;
-            musicNotice (server, outageUpText (current, seek, true));
-        }
-        scheduleVoiceStatus (server, true);
-        schedulePresence (true);
-        saveMusicState (server);
-        return;
-    }
+    // v2.207 -- слушатели не нужны: музыка идёт до конца очереди, даже если человек временно отключился.
     m.pending = false;
     m.leftByUser = false;
     console.log ('[' + (d()) + '] [music] возобновляю очередь в «' + ch.name + '»: ' + where);
@@ -21076,70 +20977,6 @@ function queueUncheckedLeft (m)
     return left;
 }
 
-function skipAbsentAuthors (guildId, curChId)
-{
-    const m = $music[guildId];
-    if (!m || !m.connection) return false;
-    if (!MUSIC_SKIP_ABSENT) return false;
-    const cand = [];
-    if (m.current) cand.push (m.current);
-    for (const t of (m.tracks || [])) cand.push (t);
-    if (cand.length < 2) return false;
-    let at = -1, ch = null;
-    for (let i = 0; i < cand.length && i < 500; i++)
-    {
-        const aCh = authorVoiceId (guildId, cand[i]);
-        if (!aCh || aCh === curChId) continue;
-        const c = client.channels.cache.get (aCh);
-        if (c) { at = i; ch = c; break; }
-    }
-    if (at <= 0 || !ch) return false;
-    const guildMove = client.guilds.cache.get (guildId);
-    if (!guildMove) return false;
-    const withCur = !!m.current;
-    const cut = withCur ? (at - 1) : at;
-    const moved = cand.slice (0, at);
-    const target = cand[at];
-    const whoName = target.byName || u (target.byId);
-    try
-    {
-        joinVoice (guildId, ch, guildMove, 'авторов пропущенных треков нет в голосовом -- ' +
-            whoName + ' слушает здесь');
-    }
-    catch (e)
-    {
-        console.error ('[music] пропуск отсутствующих авторов: переехать не вышло: ' + oneLine (e.message));
-        return false;
-    }
-    // Место трека не теряем: без этого он вернётся в очередь и заиграет с нуля (живой случай: все ушли,
-    // музыка встала на паузу, а автор другого трека слушает в своей комнате -- трек уезжал в конец
-    // очереди без своей секунды). Теперь он помнит место сам (t.seek), и playNext с него продолжит.
-    if (m.current) m.current.seek = Math.max (0, Math.round (playedMsOf (m) / 1000));
-    else if (m.seekTrack && m.seekSec) m.seekTrack.seek = Math.max (0, Math.round (m.seekSec || 0));
-    m.tracks = m.tracks.slice (cut).concat (moved);
-    m.current = null;
-    m.seekTrack = null;
-    m.seekSec = 0;
-    m.playedMs = 0;
-    m.playingSince = null;
-    m.pending = false;
-    m.pausedByNobody = false;
-    dropPreload (m);
-    m.savedChannelId = ch.id;
-    saveMusicState (guildId);
-    try { m.player.stop (true); } catch {}
-    scheduleVoiceStatus (guildId, true);
-    schedulePresence (true);
-    const names = moved.slice (0, 3).map (t => t.title || 'трек').join (', ');
-    console.log ('[' + (d()) + '] [music] ' + moved.length + ' ' + plural (moved.length, 'трек', 'трека', 'треков') +
-        ' отсутствующих авторов (' + names + (moved.length > 3 ? ' и др.' : '') +
-        ') -- переставил в конец очереди и перешёл в «' + ch.name + '»: ' + whoName + ' ждёт своё');
-    musicNotice (guildId, '⏭ ' + moved.length + ' ' + plural (moved.length, 'трек', 'трека', 'треков') +
-        ' от тех, кого нет в голосовом, -- ждать некому: поставил их в конец очереди и играю **' +
-        (target.title || 'трек') + '** в «' + ch.name + '» (добавил ' + whoName + ').');
-    return true;
-}
-
 function checkListeners (server, _noFollow = false)
 {
     const m = $music[server];
@@ -21147,68 +20984,19 @@ function checkListeners (server, _noFollow = false)
     if (m.connection)
     {
         const chId = m.connection.joinConfig.channelId;
-        const people = humansInChannel (server, chId);
         const ch = client.channels.cache.get (chId);
         const where = ch ? '«' + ch.name + '»' : chId;
-        const playing = m.player.state.status === AudioPlayerStatus.Playing;
-        if (!people && m.current && playing && !m.pausedByNobody)
-        {
-            m.pausedByNobody = true;
-            m.playedMs = playedMsOf (m);
-            m.playingSince = null;
-            try { m.player.pause (); } catch (e) {  }
-            console.log ('[' + (d()) + '] [music] в ' + where + ' никого -- пауза (продолжу, когда вернётся слушатель)');
-            saveMusicState (server);
-            scheduleVoiceStatus (server, true);
-            schedulePresence (true);
-            if (!_noFollow) return checkListeners (server, false);
-        }
-        else if (people > 0 && m.pausedByNobody)
-        {
-            m.pausedByNobody = false;
-            m.playingSince = Date.now ();
-            try { m.player.unpause (); } catch (e) {  }
-            console.log ('[' + (d()) + '] [music] слушатель вернулся в ' + where + ' -- продолжаю');
-            saveMusicState (server);
-            scheduleVoiceStatus (server, true);
-            schedulePresence (true);
-        }
-        else if (!people && !playing && !_noFollow && (m.current || m.tracks.length))
-        {
-            if (skipAbsentAuthors (server, chId)) return checkListeners (server, true);
-            const guildMove = client.guilds.cache.get (server);
-            const found = pickAuthorChannel (server, chId);
-            if (found && guildMove)
-            {
-                try
-                {
-                    joinVoice (server, found.ch, guildMove, 'в прошлой комнате никого, а автор трека ' +
-                        (found.track.byName || u (found.track.byId)) + ' слушает здесь');
-                    m.savedChannelId = found.ch.id;
-                    if (m.player.state.status === AudioPlayerStatus.Paused && !m.pausedByNobody)
-                    {
-                        m.playingSince = Date.now ();
-                        try { m.player.unpause (); } catch {  }
-                        console.log ('[' + (d()) + '] [music] приехал туда, где есть слушатель -- снимаю паузу и продолжаю');
-                        saveMusicState (server);
-                        scheduleVoiceStatus (server, true);
-                        schedulePresence (true);
-                    }
-                    return checkListeners (server, true);
-                }
-                catch (e)
-                {
-                    console.error ('[music] к автору трека не переехал: ' + oneLine (e.message));
-                }
-            }
-        }
-        if (people > 0 && m.pending && !m.current && (m.seekTrack || m.tracks.length))
+        // v2.207 -- музыка играет до конца очереди, и «нет слушателей» больше не повод ни для паузы,
+        // ни для ухода из комнаты, ни для переезда к автору: человек мог просто временно отключиться.
+        // Остановить или увести бота можно только командой (/leave, /stop).
+        if (m.pending && !m.current && (m.seekTrack || m.tracks.length))
         {
             const g = client.guilds.cache.get (server);
             const chHere = client.channels.cache.get (chId);
             if (g && chHere)
             {
-                console.log ('[' + (d()) + '] [music] слушатель зашёл в ' + where + ' -- начинаю сохранённую очередь');
+                console.log ('[' + (d()) + '] [music] запускаю сохранённую очередь в ' + where +
+                    ' -- слушателей не жду');
                 startRestored (server, chHere, g);
             }
         }
@@ -21218,12 +21006,11 @@ function checkListeners (server, _noFollow = false)
     const guild = client.guilds.cache.get (server);
     if (!guild) return;
     const ch = m.savedChannelId ? guild.channels.cache.get (m.savedChannelId) : null;
-    if (ch && humansInChannel (server, ch.id)) return startRestored (server, ch, guild);
+    if (ch) return startRestored (server, ch, guild);      // туда, где бота оставили, -- даже если там тихо
     if (_noFollow) return;
     const found = pickAuthorChannel (server, null);
     if (!found) return;
-    console.log ('[' + (d()) + '] [music] канала из прошлого запуска нет -- иду туда, где слушает автор ' +
-        'трека (' + (found.track.byName || u (found.track.byId)) + '): «' + found.ch.name + '»');
+    console.log ('[' + (d()) + '] [music] комнаты из прошлого запуска больше нет -- иду в «' + found.ch.name + '»');
     m.savedChannelId = found.ch.id;
     startRestored (server, found.ch, guild);
 }
@@ -21256,14 +21043,13 @@ function presenceNow ()
             (people ? ' · в канале ' + people : '');
         if (m.current)
         {
-            const icon = m.pausedByNobody ? '😴 '
-                : (m.player.state.status === AudioPlayerStatus.Paused ? '⏸ '
-                    : (m.current.isLive ? '🔴 ' : '🎶 '));
+            const icon = (m.player.state.status === AudioPlayerStatus.Paused ? '⏸ '
+                : (m.current.isLive ? '🔴 ' : '🎶 '));
             const suffix = ' — ' + where + tail;
             playing = icon + clipText (m.current.title || 'трек', 128 - icon.length - suffix.length) + suffix;
         }
         else if (!waiting)
-            waiting = (m.pending ? '⏸ ' + where + ' — жду слушателя' : '🎧 ' + where) + tail;
+            waiting = (m.pending ? '⏸ ' + where + ' — продолжаю очередь' : '🎧 ' + where) + tail;
     }
     if (playing) return { type: ActivityType.Listening, name: playing };
     if (waiting) return { type: ActivityType.Watching, name: waiting };
@@ -21663,7 +21449,6 @@ function leaveMusicVoice (guildId, actorId, who)
     m.current = null;
     m.playedMs = 0;
     m.playingSince = null;
-    m.pausedByNobody = false;
     dropPreload (m);
     saveMusicState (guildId);
     try { m.player.stop (true); } catch (e) {  }
@@ -21714,8 +21499,6 @@ function destroyMusic (guildId, opts = {})
         m.seekSec = 0;
         m.playedMs = 0;
         m.pending = false;
-        m.pausedByNobody = false;
-        m.playedToSomeone = false;
         clearMusicState (guildId);
     }
     else
@@ -21728,7 +21511,6 @@ function destroyMusic (guildId, opts = {})
         }
         m.current = null;
         m.pending = true;
-        m.pausedByNobody = false;
         m.leftByUser = !opts.unexpected || !!opts.kicked;
         saveMusicState (guildId);
     }
@@ -21740,7 +21522,7 @@ function destroyMusic (guildId, opts = {})
             outageDown (guildId, m.seekTrack, at);
         if (chId)
             console.log ('[' + (d()) + '] [music] вернусь в «' + (ch ? ch.name : chId) +
-                '» сам, как только связь ответит и там будут слушатели (место в треке помню; передумать -- /leave)');
+                '» сам, как только связь ответит (место в треке и очередь помню; передумать -- /leave)');
     }
     if (opts.unexpected && !opts.forget && m.leftByUser)
         voiceOutageKicked (guildId);                 // счёт обрывов: выкинули -- сам не возвращаюсь
