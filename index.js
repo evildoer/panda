@@ -11991,7 +11991,6 @@ function musicOf (guildId)
             seekSec: 0,
             savedChannelId: null,
             pending: false,
-            holdPlay: false,             // очередь вернулась после перезапуска /join: сам звук не включаю, жду /resume
             leftByUser: false,
             pausedByNobody: false,
             playedToSomeone: false,
@@ -14763,8 +14762,6 @@ async function playNext (guildId)
     if (m.seekTrack !== m.tracks[0]) m.streamRetries = 0;
     let track = m.tracks.shift ();
     m.current = track;
-    m.pending = false;
-    m.holdPlay = false;
     followTrackAuthor (guildId, track);
     const seekFrom = seekWantOf (m, track);
     const fromPreload = !!(m.preload && m.preload.track === track && !seekFrom);
@@ -19582,8 +19579,8 @@ function queueHeadText (m)
             (m.pausedByNobody ? ' _(пауза: нет слушателей)_' : '');
     }
     if (m.pending && m.tracks.length)
-        return '⏸ Музыка на паузе -- сама не включаю, продолжу по `/resume` (или `/play`)' +
-            (m.connection ? '' : ' -- или позови `/join`');
+        return '⏸ Музыка ждёт слушателя -- зайди в голосовой канал, и я начну с того же места' +
+            (m.connection ? '' : ' (или позови `/join`)');
     return '🎵 **Сейчас:** —';
 }
 
@@ -19988,7 +19985,7 @@ async function resumeMusic (server)
                     ' -- иду туда, где слушает автор трека (' +
                     (found.track.byName || u (found.track.byId)) + '): «' + found.ch.name + '» (' + where + ')');
                 m.savedChannelId = found.ch.id;
-                startRestored (server, found.ch, guild, false);
+                startRestored (server, found.ch, guild);
                 return;
             }
             if (!ch)
@@ -20005,14 +20002,12 @@ async function resumeMusic (server)
             saveMusicState (server);
             return;
         }
-        startRestored (server, ch, guild, false);
+        startRestored (server, ch, guild);
     }
     catch (e) { console.error ('[music] не смог возобновить очередь: ' + oneLine (e.message)); }
 }
 
-// v2.206 -- сам музыку не включаю: после перезапуска и /join очередь только помню (play = false),
-// а продолжать сам могу лишь то, что играло до обрыва связи. Звук -- по /resume (или /play).
-function startRestored (server, ch, guild, play = null)
+function startRestored (server, ch, guild)
 {
     const m = musicOf (server);
     const current = m.seekTrack || null;
@@ -20024,22 +20019,6 @@ function startRestored (server, ch, guild, play = null)
     if (!joinVoice (server, ch, guild) || !m.connection) return;
     m.savedChannelId = ch.id;
     voiceOutageFinish (server, true);                    // счёт обрывов: вернулся сам
-    // По умолчанию продолжаю только то, что уже звучало (holdPlay=false); тихую очередь не завожу.
-    const wantPlay = (play === null) ? !m.holdPlay : !!play;
-    m.holdPlay = !wantPlay;
-    if (!wantPlay)
-    {
-        // Сам музыку не включаю (её слова: «я не ставил никакой музыки»): очередь и место помню,
-        // звук начнётся только по /resume (или /play).
-        m.pending = true;
-        m.leftByUser = false;
-        console.log ('[' + (d()) + '] [music] очередь на месте в «' + ch.name + '»: ' + where +
-            ' -- музыку сам не включаю, начну по /resume (или /play)');
-        scheduleVoiceStatus (server, true);
-        schedulePresence (true);
-        saveMusicState (server);
-        return;
-    }
     if (!humansInChannel (server, ch.id))
     {
         m.pending = true;
@@ -20057,9 +20036,8 @@ function startRestored (server, ch, guild, play = null)
         return;
     }
     m.pending = false;
-    m.holdPlay = false;
     m.leftByUser = false;
-    console.log ('[' + (d()) + '] [music] включаю очередь в «' + ch.name + '» (то, что уже звучало): ' + where);
+    console.log ('[' + (d()) + '] [music] возобновляю очередь в «' + ch.name + '»: ' + where);
     schedulePresence (true);
     playNext (server);
     scheduleDeadScan (server);
@@ -20091,7 +20069,7 @@ function outageUpText (track, sec, waiting, copy = false)
     const at = (_s >= 1 && (!track || !track.isLive)) ? ' с ' + fmtDur (_s) : '';
     if (waiting)
         return '🔄 Связь вернулась -- я снова в канале, но слушателей нет: продолжу ' + what + at +
-            ' по `/resume`.';
+            ', как только кто-нибудь зайдёт.';
     if (copy)
         return '🔄 Я снова в канале -- играю ' + what +
             (at ? ' с того же места (' + fmtDur (_s) + ')' : '') +
@@ -20518,7 +20496,7 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
             lines.push ('⏳ Жду сеть (попытка ' + (m.netWait.tries || 1) + '): ' + (m.netWait.lastWhy || 'нет ответа') +
                 ' -- очередь и место в треке целы');
         else if (m.pending)
-            lines.push ('⏸ На паузе: музыку сама не включаю -- продолжу по `/resume` (или `/play`)');
+            lines.push ('⏸ На паузе: в канале нет слушателей -- продолжу, когда кто-нибудь зайдёт');
         const vp = voicePingNow (m);
         const vch = (m.connection && m.connection.joinConfig) ? m.connection.joinConfig.channelId : '';
         if (m.connection)
@@ -20761,21 +20739,7 @@ function musicPause (guildId, who)
 function musicResume (guildId, who)
 {
     const m = musicOf (guildId);
-    if (!m) return false;
-    if (!m.current && m.connection && (m.seekTrack || m.tracks.length))
-    {
-        const guild = client.guilds.cache.get (guildId);
-        const chId = m.connection.joinConfig ? m.connection.joinConfig.channelId : null;
-        const ch = (guild && chId) ? guild.channels.cache.get (chId) : null;
-        if (guild && ch)
-        {
-            // Очередь восстановлена после перезапуска /join: включаю по просьбе, с того же места.
-            console.log ('[' + (d()) + '] [music] (кто: ' + (who || '?') + ') /resume -- включаю очередь в «' + ch.name + '»');
-            startRestored (guildId, ch, guild, true);
-            return true;
-        }
-    }
-    if (!m.player) return false;
+    if (!m || !m.player) return false;
     m.player.unpause ();
     m.playingSince = Date.now ();
     saveMusicState (guildId);
@@ -21240,8 +21204,6 @@ function checkListeners (server, _noFollow = false)
         }
         if (people > 0 && m.pending && !m.current && (m.seekTrack || m.tracks.length))
         {
-            // После перезапуска /join очередь сама не заводится -- только по /resume (или /play).
-            if (m.holdPlay) return;
             const g = client.guilds.cache.get (server);
             const chHere = client.channels.cache.get (chId);
             if (g && chHere)
@@ -21256,7 +21218,6 @@ function checkListeners (server, _noFollow = false)
     const guild = client.guilds.cache.get (server);
     if (!guild) return;
     const ch = m.savedChannelId ? guild.channels.cache.get (m.savedChannelId) : null;
-    // Продолжаю сам только то, что играло до обрыва; тихую очередь не завожу без /resume.
     if (ch && humansInChannel (server, ch.id)) return startRestored (server, ch, guild);
     if (_noFollow) return;
     const found = pickAuthorChannel (server, null);
@@ -21302,7 +21263,7 @@ function presenceNow ()
             playing = icon + clipText (m.current.title || 'трек', 128 - icon.length - suffix.length) + suffix;
         }
         else if (!waiting)
-            waiting = (m.pending ? '⏸ ' + where + ' — жду /resume' : '🎧 ' + where) + tail;
+            waiting = (m.pending ? '⏸ ' + where + ' — жду слушателя' : '🎧 ' + where) + tail;
     }
     if (playing) return { type: ActivityType.Listening, name: playing };
     if (waiting) return { type: ActivityType.Watching, name: waiting };
@@ -21633,14 +21594,9 @@ async function joinMusicChannel (interaction)
     {
         const next = m.tracks[0];
         const at = (m.seekTrack === next && m.seekSec) ? (next.isLive ? '' : ' с ' + fmtDur (m.seekSec)) : '';
-        m.pending = true;
-        m.holdPlay = true;
-        saveMusicState (guildId);
-        scheduleVoiceStatus (guildId, true);
-        schedulePresence (true);
-        resume = '\n⏸ Очередь на месте: **' + (next.title || 'трек') + '**' + at +
-            (m.tracks.length > 1 ? ' (далее ещё ' + (m.tracks.length - 1) + ')' : '') +
-            ' -- музыку сам не включаю, начну по `/resume` (или `/play`)';
+        playNext (guildId);
+        resume = ' Продолжаю очередь: **' + (next.title || 'трек') + '**' + at +
+            (m.tracks.length ? ' (далее ещё ' + m.tracks.length + ')' : '');
     }
     const fromButton = typeof interaction.isButton === 'function' && interaction.isButton ();
     return interaction.reply
@@ -23545,11 +23501,9 @@ client.on ('interactionCreate', async (interaction) =>
         }
         else if (name === 'resume')
         {
-            const ok = musicResume (guildId, interaction.member ? uuu (interaction.member) : interaction.user.username);
+            musicResume (guildId, interaction.member ? uuu (interaction.member) : interaction.user.username);
             qRedraw ();
-            return interaction.reply (ok ? '▶️ Продолжаем.'
-                : { content: '🤷 Продолжать нечего: очередь пуста или я не в голосовом (`/join`, потом `/resume`).',
-                    flags: MessageFlags.Ephemeral });
+            return interaction.reply ('▶️ Продолжаем.');
         }
         else if (name === 'nowplaying')
         {
