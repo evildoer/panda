@@ -14465,6 +14465,34 @@ function pickAuthorChannel (guildId, curChId)
     return null;
 }
 
+// v2.205 -- из пустоты возвращаюсь не только в ту комнату, где оборвалась связь: за ночь она может опустеть,
+// а слушатели будут в другой. Так вышло 03.12: в «@💙Лапуля💛» осталось никого, и бот простоял вне голоса
+// с 04:47 до самого /join, хотя lapulya666 с 05:11 была в «🎵…». Смотрю так: прошлая комната (если в ней есть
+// люди), потом комната автора играющего трека, потом любая комната гильдии, где слушают (где людей больше).
+// AFK-комнату не трогаю: там сидят не слушать, а отходить.
+function pickRejoinChannel (guildId)
+{
+    const m = $music[guildId];
+    const guild = client.guilds.cache.get (guildId);
+    if (!m || !guild || !guild.channels || !guild.channels.cache) return null;
+    const aloud = ch => !!ch && (!ch.isVoiceBased || ch.isVoiceBased ()) && ch.id !== guild.afkChannelId &&
+        humansInChannel (guildId, ch.id) > 0;
+    const saved = m.savedChannelId ? guild.channels.cache.get (m.savedChannelId) : null;
+    if (aloud (saved)) return saved;
+    const aCh = authorVoiceId (guildId, m.current || m.seekTrack || null);
+    const a = aCh ? guild.channels.cache.get (aCh) : null;
+    if (aloud (a)) return a;
+    let best = null, bestN = 0;
+    for (const ch of guild.channels.cache.values ())
+    {
+        if (!ch || ch.id === guild.afkChannelId) continue;
+        if (typeof ch.isVoiceBased === 'function' && !ch.isVoiceBased ()) continue;
+        const n = humansInChannel (guildId, ch.id);
+        if (n > bestN) { best = ch; bestN = n; }
+    }
+    return best;
+}
+
 function followTrackAuthor (guildId, track)
 {
     const m = musicOf (guildId);
@@ -15551,25 +15579,30 @@ const musicNetTick = setInterval
                 if (!m || !m.netWait || m.current) continue;
                 if (m.leaving && m.connection) continue;
                 if (!m.tracks.length && !m.seekTrack) { m.netWait = null; continue; }
-                if (!m.connection && !m.leftByUser && m.savedChannelId)
+                if (!m.connection && !m.leftByUser)
                 {
                     const gwReady = (typeof client.ws.status !== 'number' || client.ws.status === 0);
                     const guild = client.guilds.cache.get (g);
-                    const ch = guild ? guild.channels.cache.get (m.savedChannelId) : null;
-                    if (gwReady && guild && ch && typeof ch.isVoiceBased === 'function' && ch.isVoiceBased () &&
-                        humansInChannel (g, ch.id) > 0 && (now - (m.netWait.rejoinAt || 0)) > 15000)
+                    if (gwReady && guild && (now - (m.netWait.rejoinAt || 0)) > 15000)
                     {
-                        m.netWait.rejoinAt = now;
-                        if (!m.netWait.rejoinLogged)
+                        const before = m.savedChannelId;
+                        const ch = pickRejoinChannel (g);   // прошлую комнату, а если там никого -- где слушают
+                        if (ch)
                         {
-                            m.netWait.rejoinLogged = true;
-                            console.log ('[' + (d()) + '] [music] меня нет в голосовом, а в «' + ch.name +
-                                '» есть слушатели -- возвращаюсь сам');
+                            m.netWait.rejoinAt = now;
+                            if (!m.netWait.rejoinLogged || m.netWait.toId !== ch.id)
+                            {
+                                m.netWait.rejoinLogged = true;
+                                m.netWait.toId = ch.id;
+                                const was = before && before !== ch.id ? (client.channels.cache.get (before) || null) : null;
+                                console.log ('[' + (d()) + '] [music] меня нет в голосовом, а в «' + ch.name +
+                                    '» есть слушатели -- возвращаюсь сам' + (was
+                                        ? ' (в прошлой комнате «' + was.name + '» никого)' : ''));
+                            }
+                            voiceOutageAttempt (g);              // счёт обрывов: попытка возврата
+                            startRestored (g, ch, guild);
+                            if (m.connection) m.netWait = null;
                         }
-                        voiceOutageAttempt (g);              // счёт обрывов: попытка возврата
-                        startRestored (g, ch, guild);
-                        if (m.connection) m.netWait = null;
-                        continue;
                     }
                     if (!m.connection) continue;
                 }
