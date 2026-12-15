@@ -392,6 +392,7 @@ const SUPERVISED = BOT_RUN && process.env.PANDAMIA_SUPERVISOR === '1';   // на
 const BOOT_AFTER_CRASH = BOT_RUN && process.env.PANDAMIA_RESTART_AFTER_CRASH === '1';
 let actAsSupervisor = false;   // v2.160: процесс сам поднял супервизор и бота ребёнком -- значит, это нянька, а не бот
                                // (тогда аварийный отчёт о сбое не пишу: его напишет сам бот, иначе на каждый выход няньки был бы лишний файл)
+const { AsyncLocalStorage } = require ('async_hooks');
 const utilMod = require ('util');
 const fsLog = require ('fs');
 const pathMod = require ('path');
@@ -438,6 +439,51 @@ function logRedactSecrets (line)   // ключ шифрования базы в 
     if (!/[0-9a-fA-F]{64}/.test (s)) return s;
     if (!/db_key|ключ|key/i.test (s)) return s;
     return s.replace (/[0-9a-fA-F]{64}/g, '«ключ скрыт: смотри консоль бота»');
+}
+// v2.208 -- в консоли и логе видно, к какому серверу относится строка: у строк из событий Discord и
+// серверных таймеров после времени стоит [name] сервера из config.json (например [PANDAMIA] или [QUBE]).
+// Общие строки ([net], [gw], запуск) остаются без префикса. Контекст живёт в AsyncLocalStorage, поэтому
+// одновременная работа двух серверов не путает чужие строки.
+const $srvLogCtx = new AsyncLocalStorage ();
+function srvLogTag (server)
+{
+    if (!server) return '';
+    const s = SERVERS && SERVERS[server];
+    if (!s || typeof s !== 'object') return '';
+    const nm = (s.name === undefined || s.name === null) ? '' : String (s.name).trim ();
+    return nm || String (server);
+}
+function srvRun (server, fn) { return $srvLogCtx.run ({server: server ? String (server) : ''}, fn); }
+function srvEnter (server) { $srvLogCtx.enterWith ({server: server ? String (server) : ''}); }
+function logWithServerTag (line)
+{
+    const st = $srvLogCtx.getStore ();
+    if (!st || !st.server) return line;
+    const tag = srvLogTag (st.server);
+    if (!tag) return line;
+    const m = /^(\[[^\]]*\])\s/.exec (line);
+    if (m) return m[1] + ' [' + tag + '] ' + line.slice (m[0].length);
+    return '[' + tag + '] ' + line;
+}
+function eventServerId (name, args)
+{
+    const idOf = v =>
+    {
+        if (!v || typeof v !== 'object') return '';
+        if (v.guild && v.guild.id) return String (v.guild.id);
+        if (v.guildId) return String (v.guildId);
+        return '';
+    };
+    if (!name) return '';
+    for (const a of args)
+    {
+        const id = idOf (a);
+        if (id) return id;
+    }
+    if (name === 'guildAuditLogEntryCreate' && args[1] && args[1].id) return String (args[1].id);
+    if (/^guild(Create|Delete|Update|Available|Unavailable|IntegrationsUpdate)$/.test (name) &&
+        args[0] && args[0].id) return String (args[0].id);
+    return '';
 }
 function logFileWrite (line)
 {
@@ -576,7 +622,7 @@ if (BOT_RUN)
     if (_con) { $conWrite = _con.write; $conDrain = _con.drain; $conHalt = _con.halt; }
     const _mirror = (syncSink, asyncSink) => (...args) =>
     {
-        const line = utilMod.format (...args);
+        const line = logWithServerTag (utilMod.format (...args));
         logFileWrite (line);
         return asyncSink ? asyncSink (line) : syncSink (line);
     };
@@ -1992,6 +2038,15 @@ const client = new Client
     }
 );
 
+// v2.208 -- каждое событие Discord идёт в своём контексте сервера: так строки получают его имя.
+const $clientEmit = client.emit.bind (client);
+client.emit = function (event, ...args)
+{
+    const sid = eventServerId (event, args);
+    if (!sid) return $clientEmit (event, ...args);
+    return $srvLogCtx.run ({server: sid}, () => $clientEmit (event, ...args));
+};
+
 const GATEWAY_RELOGIN_MS = 90 * 1000;
 const WS_STATUS = { 0: 'готов', 1: 'соединяюсь', 2: 'переподключаюсь', 3: 'idle', 4: 'почти готов', 5: 'отключён', 6: 'жду гильдии', 7: 'возобновляю сессию' };
 let $bootOnce = false;
@@ -2935,6 +2990,7 @@ function dbBackupTick ()
             ' назад, а расписание -- каждые ' + BACKUP_EVERY_MINUTES + ' мин: делаю копию сейчас');
     for (const _srv of dbServerListOn ())
     {
+        srvEnter (_srv);
         const _name = _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
         const _res = dbBackupMake (_srv);
         if (!_res.ok)
@@ -7447,11 +7503,12 @@ client.on
             console.error ('[' + (d()) + '] [config] ' + _srvLine);
         for (let server in SERVERS)
             if (SERVERS[server].allow)
-                resumeMusic (server).catch (e => console.error ('[music] не смог возобновить очередь: ' +
-                    oneLine ((e && e.message) || e)));
+                srvRun (server, () => resumeMusic (server).catch (e => console.error ('[music] не смог возобновить очередь: ' +
+                    oneLine ((e && e.message) || e))));
         for (let server in SERVERS)
         {
             if (!SERVERS[server].allow) continue;
+            srvEnter (server);
             $membersSnapshot[server] = await fetchAllMembersRest (server).catch (() => null);
             $membersSnapshotAt[server] = Date.now ();
             if ($membersSnapshot[server])
@@ -7468,13 +7525,16 @@ client.on
             await sweepSavedRoles (server);
             await sweepBanHistory (server);
             await tempSweep (server);
-        }            setInterval
+        }
+        srvEnter ('');
+        setInterval
             (
                 async () =>
                 {
                     for (let server in SERVERS)
                     {
                         if (!SERVERS[server].allow) continue;
+                        srvEnter (server);
                         let steps =
                         [
                             () => pollMembers (server),
@@ -13915,7 +13975,7 @@ if (MUSIC_CACHE)
         for (const id of Object.keys ($music))
         {
             if ($music[id] && $music[id].fill) continue;
-            cacheFillTick (id).catch (() => {});
+            srvRun (id, () => cacheFillTick (id).catch (() => {}));
         }
     }, CACHE_FILL_EVERY_MS).unref ();
 
@@ -15474,7 +15534,7 @@ const voiceStatusTick = setInterval
     () =>
     {
         for (let g in $music)
-            if ($music[g].connection) scheduleVoiceStatus (g);
+            if ($music[g].connection) srvRun (g, () => scheduleVoiceStatus (g));
     },
     60 * 1000
 );
@@ -15490,7 +15550,7 @@ const musicSaveTick = setInterval
         for (let g in $music)
         {
             const m = $music[g];
-            if (m && m.current && m.playingSince) saveMusicState (g);
+            if (m && m.current && m.playingSince) srvRun (g, () => saveMusicState (g));
         }
     },
     5 * 60 * 1000      // v2.196 -- страховка, а не основной путь: очередь пишется на событиях (старт/конец
@@ -15506,6 +15566,7 @@ const musicNetTick = setInterval
             const now = Date.now ();
             for (const g of Object.keys ($music))
             {
+                srvEnter (g);
                 const m = $music[g];
                 if (!m || !m.netWait || m.current) continue;
                 if (m.leaving && m.connection) continue;
@@ -15744,6 +15805,7 @@ function mediaWatchRun (now)
 {
     for (const g of Object.keys ($music))
     {
+        srvEnter (g);
         const m = $music[g];
         if (!m || !m.connection || !m.current || m.leaving || voiceRealBusy) continue;
         const st = m.connection.state;
@@ -16259,6 +16321,7 @@ function daveWatchRun (now)
 {
     for (const g of Object.keys ($music))
     {
+        srvEnter (g);
         const m = $music[g];
         if (!m) continue;
         const live = !!(m.connection && m.current && !m.leaving && !voiceRealBusy);
@@ -19827,7 +19890,7 @@ if (QUEUE_LIVE_MS)
             if (!m || !Array.isArray (m.qMsgs) || !m.qMsgs.length) continue;
             if (!m.qMsgs.some (w => w && (now - (w.at || 0)) >= QUEUE_LIVE_MS)) continue;
             for (const w of m.qMsgs) w.at = now;
-            queueLiveTick (g).catch (() => {});
+            srvRun (g, () => queueLiveTick (g).catch (() => {}));
         }
     }, QUEUE_LIVE_STEP).unref ();
 
@@ -20876,7 +20939,7 @@ function scheduleDeadScan (guildId, delay = 8000)
     const m = $music[guildId];
     if (!m || m.deadScanTimer) return;
     m.deadScanAt = Date.now () + delay;
-    m.deadScanTimer = setTimeout (() => { m.deadScanTimer = null; deadScan (guildId).catch (() => {}); }, delay);
+    m.deadScanTimer = setTimeout (() => { m.deadScanTimer = null; srvRun (guildId, () => deadScan (guildId).catch (() => {})); }, delay);
     if (m.deadScanTimer && m.deadScanTimer.unref) m.deadScanTimer.unref ();
 }
 
@@ -21819,6 +21882,7 @@ async function registerMusicCommands ()
     for (let server in SERVERS)
     {
         if (!SERVERS[server].allow) continue;
+        srvEnter (server);
         try
         {
             await rest.put
@@ -21837,6 +21901,7 @@ async function registerMusicCommands ()
                         _code === 403 ? ' -- у бота нет права ставить команды на этом сервере (403)' : ''));
         }
     }
+    srvEnter ('');
     try
     {
         await rest.put (Routes.applicationCommands (appId), { body: [healthCommand] });
