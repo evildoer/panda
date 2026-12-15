@@ -4225,6 +4225,20 @@ async function moveToVoice (state, channel_id, reason)
     return ok;
 }
 
+// Владелец канала: участнику ЛИЧНО дано любое из 5 прав канала.
+// Права от ролей, @everyone и администратора владельцем не считаются.
+const OWNER_RIGHTS = [
+    PermissionsBitField.Flags.ManageChannels,
+    PermissionsBitField.Flags.ManageRoles,
+    PermissionsBitField.Flags.MuteMembers,
+    PermissionsBitField.Flags.DeafenMembers,
+    PermissionsBitField.Flags.MoveMembers,
+];
+function hasOwnerRights (allow)
+{
+    return !!allow && OWNER_RIGHTS.some (flag => allow.has (flag));
+}
+
 async function ownersOf (channel)
 {
     var owners = channel
@@ -4234,7 +4248,7 @@ async function ownersOf (channel)
                 (
                     permission =>
                         permission.type === 1 &&
-                        permission.allow.has (PermissionsBitField.Flags.ManageChannels)
+                        hasOwnerRights (permission.allow)
                 );
     var promises = owners.map
     (
@@ -4387,17 +4401,10 @@ async function modNick (server, member)
                 }
                 return;
             }
-            if
-            (
-                member.voice.channel &&
-                (
-                    member.voice.channel.permissionsFor(member).has(PermissionsBitField.Flags.ManageChannels) ||
-                    member.voice.channel.permissionsFor(member).has(PermissionsBitField.Flags.ManageRoles) ||
-                    member.voice.channel.permissionsFor(member).has(PermissionsBitField.Flags.MoveMembers) ||
-                    member.voice.channel.permissionsFor(member).has(PermissionsBitField.Flags.DeafenMembers) ||
-                    member.voice.channel.permissionsFor(member).has(PermissionsBitField.Flags.MuteMembers)
-                )
-            )
+            const voiceOwner = member.voice.channel
+                ? member.voice.channel.permissionOverwrites.cache.get (member.id)
+                : null;
+            if (voiceOwner && hasOwnerRights (voiceOwner.allow))
             {
                 if (!nick.startsWith (tag))
                 {
@@ -6708,14 +6715,7 @@ async function sweepNicks (server)
             const channel = vs.channel || client.channels.cache.get (vs.channelId);
             if (!channel) continue;
             const ow = channel.permissionOverwrites.cache.get (vs.id);
-            const hasRights = !!ow &&
-            (
-                ow.allow.has (PermissionsBitField.Flags.ManageChannels) ||
-                ow.allow.has (PermissionsBitField.Flags.ManageRoles) ||
-                ow.allow.has (PermissionsBitField.Flags.MoveMembers) ||
-                ow.allow.has (PermissionsBitField.Flags.DeafenMembers) ||
-                ow.allow.has (PermissionsBitField.Flags.MuteMembers)
-            );
+            const hasRights = hasOwnerRights (ow && ow.allow);
             const base = vs.member || guild.members.cache.get (vs.id);
             if (!base || base.user.bot) continue;
             checked++;
