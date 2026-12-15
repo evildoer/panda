@@ -4269,6 +4269,13 @@ function roleForManageExtra (server, member)
     return !!(role && member && member.roles && member.roles.cache.has (String (role)));
 }
 
+// v2.210 -- channel_rights_dm_toggle: true (по умолчанию) -- при ручной правке прав канала
+// человеку уходит ЛС, как было; false -- ЛС не отправляется (журнал и живой лог остаются).
+function channelRightsDmOn (server)
+{
+    return !SERVERS[server] || SERVERS[server].channel_rights_dm_toggle !== false;
+}
+
 function isStaff (server, member)
 {
     return !!member &&
@@ -5032,7 +5039,12 @@ async function voiceRoomTell (source, state, r, on, room, o)
         const owners = opt.owners || await ownersOf (room).catch (() => null);
         const src = VOICE_ROOM_SOURCES[source] || {};
         const words = voiceRoomWords (r, on, room);
-        if (!member.user.bot)
+        const rightsEdit = source === 'права канала' || source === 'права канала (вне комнаты)';
+        const dmOff = rightsEdit && !channelRightsDmOn (room.guild.id);
+        if (dmOff)
+            console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ЛС ' + uuu (member) +
+                ' не отправляю -- channel_rights_dm_toggle: false (правка прав канала в «' + code (cc (room)) + '»)');
+        else if (!member.user.bot)
         {
             try
             {
@@ -6934,6 +6946,7 @@ function configSanityIssues ()
             out.push ('сервер ' + nm + ': allow = ' + JSON.stringify (s.allow) + ': ожидается true или false (без кавычек) -- ' +
                 'такое значение считаю ВЫКЛЮЧЕННЫМ: экземпляр не обслуживается');
         boolKeys (s, 'сервер ' + nm, ['welcome_prefix', 'save_roles', 'role_for_manage_toggle',
+                                      'channel_rights_dm_toggle',
                                       'show_owner_hoster', 'show_owner_server', 'onLeaveBanRealy', 'onEnterBanRealy']);
         if (idOk (s.welcome_message) && !idOk (s.welcome_channel))
             out.push ('сервер ' + nm + ': welcome_message задан, а welcome_channel пуст/неверен -- ' +
@@ -7080,7 +7093,8 @@ const CONFIG_ORDER = {
         ['role_admin', 'role_moder', 'role_dj'],
         ['temp_category', 'temp_lobby'],
         ['tag_add', 'tag'],
-        ['role_for_manage', 'role_for_manage_toggle', 'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'],
+        ['role_for_manage', 'role_for_manage_toggle', 'channel_rights_dm_toggle',
+         'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'],
         ['welcome_channel', 'welcome_message', 'welcome_prefix', 'welcome_public_channel', 'welcome_public_message'],
         ['queue_page', 'onLeaveBanTimeout', 'onLeaveBanRealy', 'onEnterBanRealy'],
         ['save_roles', 'save_roles_days', 'save_roles_exclude'],
@@ -7271,7 +7285,8 @@ const APP_ID_MISMATCH = !!(CONFIG_APP_ID && TOKEN_APP_ID && CONFIG_APP_ID !== TO
 
 const SERVER_TUNED_KEYS = ['name', 'log_channel', 'pipe_channel_source', 'pipe_channel_target',
     'channel_common', 'deaf_exempt', 'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_manage_toggle',
-    'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat', 'temp_category', 'temp_lobby',
+    'channel_rights_dm_toggle', 'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat',
+    'temp_category', 'temp_lobby',
     'welcome_channel', 'welcome_message', 'welcome_public_channel', 'owner_server',
     'onLeaveBanTimeout', 'onLeaveBanRealy', 'onEnterBanRealy', 'save_roles', 'save_roles_days',
     'bans_history_days', 'queue_page', 'tag_add', 'tag'];
@@ -14275,6 +14290,8 @@ function configCli ()
             row (k, orDash (s[k]), has (k) ? 'config.json' : '-- (в файле нет)');
         row ('role_for_manage_toggle', roleForManageAll (id) ? 'нет -- доп. права всем владельцам канала' : 'да -- только с ролью role_for_manage',
             has ('role_for_manage_toggle') ? 'config.json' : 'по умолчанию (да)');
+        row ('channel_rights_dm_toggle', channelRightsDmOn (id) ? 'да -- ЛС при ручной правке прав канала' : 'нет -- без ЛС (журнал остаётся)',
+            has ('channel_rights_dm_toggle') ? 'config.json' : 'по умолчанию (да)');
         row ('tag_add (ключ в нике)', YN (tagEnabled (id)),
             s.tag_add === undefined || s.tag_add === null ? 'по умолчанию (не ставится)'
                 : (typeof s.tag_add === 'boolean' ? 'config.json' : 'config.json (мусор -- выкл, см. замечания)'));
