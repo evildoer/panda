@@ -4538,7 +4538,10 @@ client.on ('channelDelete', async (channel) =>
     {
         const owners = await ownersOf (channel).catch (() => new Map ());
         for (const owner of owners.values ())
+        {
             logChannelOwnerRights (server, channel, owner, true, true);
+            console.log ('[' + (d()) + '] ' + owner.user.username + ' лишился прав в ' + channel.name + ' [удаление канала]');
+        }
     }
 });
 
