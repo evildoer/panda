@@ -4968,7 +4968,8 @@ const VOICE_ROOM_RULES =
 //                       ищем комнату по личному запрету, снимаем запрет и рассказываем;
 //   'права канала (вне комнаты)' -- v2.173: правку прав канала сделали руками, а человека в этой комнате
 //                       нет (он в другой комнате или вне голосового): менять нечего, только рассказываем.
-// dmToggle: true -- у этих источников ЛС можно выключить ключом channel_rights_dm_toggle (журнал остаётся).
+// dmToggle: true -- у этих источников ЛС можно выключить ключом channel_rights_dm_toggle (запись в журнале
+// остаётся, но становится серой: человек об этом мог не узнать).
 const VOICE_ROOM_SOURCES =
 {
     'переезд':        { tell: false, audit: false, note: '' },
@@ -5038,11 +5039,12 @@ async function voiceRoomTell (source, state, r, on, room, o)
                 ((state.member && state.member.user) ? state.member : null);
         if (!member || !member.user) return;
         const owners = opt.owners || await ownersOf (room).catch (() => null);
-                const src = VOICE_ROOM_SOURCES[source] || {};
+        const src = VOICE_ROOM_SOURCES[source] || {};
         const words = voiceRoomWords (r, on, room);
+        const dmOff = !!src.dmToggle && !channelRightsDmOn (room.guild.id);
         if (!member.user.bot)
         {
-            if (src.dmToggle && !channelRightsDmOn (room.guild.id))
+            if (dmOff)
                 console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ЛС ' + uuu (member) +
                     ' не отправляю -- channel_rights_dm_toggle: false (правка прав канала в «' + code (cc (room)) + '»)');
             else
@@ -5082,7 +5084,8 @@ async function voiceRoomTell (source, state, r, on, room, o)
                         name: uuu (member),
                         icon_url: member.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
                     },
-                    color: on ? r.colorOn : r.colorOff,
+                    // серый -- ЛС не ушло из-за channel_rights_dm_toggle: человек мог не узнать об ограничении
+                    color: (dmOff && !member.user.bot) ? 0x808080 : (on ? r.colorOn : r.colorOff),
                     description: u (state.id) + ' ' + words + (src.note ? ' ' + src.note : '') + '\n' +
                         voiceRoomOwnersLine (owners) + '\nПодробности смотрите в журнале аудита.',
                     footer: { text: SERVERS[server].name },
