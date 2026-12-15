@@ -4256,7 +4256,7 @@ async function ownersOf (channel)
 }
 
 // Запись в log_channel о правах владельца голосового канала: выдал, лишился или канал удалён.
-function logChannelOwnerRights (server, channel, owner, lost, deleted)
+function logChannelOwnerRights (server, channel, owner, lost = false, deleted = false)
 {
     const log_channel = SERVERS[server] ? SERVERS[server].log_channel : '';
     if (!log_channel) return;
@@ -4538,10 +4538,7 @@ client.on ('channelDelete', async (channel) =>
     {
         const owners = await ownersOf (channel).catch (() => new Map ());
         for (const owner of owners.values ())
-        {
             logChannelOwnerRights (server, channel, owner, true, true);
-            console.log ('[' + (d()) + '] ' + owner.user.username + ' лишился прав в ' + channel.name + ' [удаление канала]');
-        }
     }
 });
 
