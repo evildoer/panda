@@ -4249,10 +4249,43 @@ async function ownersOf (channel)
                     owners.delete (owner.id);
             }
         )
-        .catch (console.error)
+        .catch (e => { console.error (e); owners.delete (owner.id); })
     );
     await Promise.all (promises);
     return owners;
+}
+
+// Запись в log_channel о правах владельца голосового канала: выдал, лишился или канал удалён.
+function logChannelOwnerRights (server, channel, owner, lost, deleted)
+{
+    const log_channel = SERVERS[server] ? SERVERS[server].log_channel : '';
+    if (!log_channel) return;
+    const log_text = `${owner.user}` + (lost
+        ? ' **лишился** ❌ прав на канал `' + code (cc (channel)) + '` 🟥' + (deleted ? ' [удаление канала]' : '')
+        : ' **получает** 💪 права на канал `' + code (cc (channel)) + '` 🟩');
+    logTo (log_channel).send
+    (
+        {
+            embeds:
+            [
+                {
+                    author:
+                    {
+                        name: uuu (owner),
+                        icon_url: owner.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
+                    },
+                    color: lost ? 0xFF0000 : 0x0000FF,
+                    description: log_text,
+                    footer:
+                    {
+                        text: SERVERS[server].name,
+                    },
+                    timestamp: dt(),
+                },
+            ]
+        }
+    )
+    .catch (console.error);
 }
 
 // v2.209 -- role_for_manage_toggle: true (по умолчанию) -- доп. права ManageRoles/MoveMembers
@@ -4398,7 +4431,6 @@ client.on ('channelCreate', async (newChannel) =>
         if (server in SERVERS && SERVERS[server].allow)
         {
             console.log ('[' + (d()) + '] [channel] создан ' + (newChannel.parent ? '«' + newChannel.parent.name + '» / ' : '') + '«' + newChannel.name + '»');
-            let log_channel = SERVERS[server].log_channel;
             if (newChannel.type === ChannelType.GuildVoice)
             {
 var bitrate = 64;
@@ -4486,33 +4518,7 @@ var bitrate = 64;
                                 server, owner
                             )
                             .catch (console.error);
-                            if (log_channel)
-                            {
-                                let log_text = `${owner.user}` + ' **получает** 💪 права на канал `' + code(cc(newChannel)) + '` 🟩';
-                                logTo (log_channel).send
-                                (
-                                    {
-                                        embeds:
-                                        [
-                                            {
-                                                author:
-                                                {
-                                                    name: uuu (owner),
-                                                    icon_url: owner.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
-                                                },
-                                                color: 0x0000FF,
-                                                description: log_text,
-                                                footer:
-                                                {
-                                                    text: SERVERS[server].name,
-                                                },
-                                                timestamp: dt(),
-                                            },
-                                        ]
-                                    }
-                                )
-                                .catch (console.error);
-                            }
+                            logChannelOwnerRights (server, newChannel, owner, false);
                             console.log ('[' + (d()) + '] ' + owner.user.username + ' получил права в ' + newChannel.name);
                         }
                     )
@@ -4523,11 +4529,20 @@ var bitrate = 64;
     }
 });
 
-client.on ('channelDelete', (channel) =>
+client.on ('channelDelete', async (channel) =>
 {
     const server = channel.guild ? channel.guild.id : '';
-    if (server in SERVERS && SERVERS[server].allow)
-        console.log ('[' + (d()) + '] [channel] удалён ' + (channel.parent ? '«' + channel.parent.name + '» / ' : '') + '«' + channel.name + '»');
+    if (!(server in SERVERS && SERVERS[server].allow)) return;
+    console.log ('[' + (d()) + '] [channel] удалён ' + (channel.parent ? '«' + channel.parent.name + '» / ' : '') + '«' + channel.name + '»');
+    if (channel.type === ChannelType.GuildVoice && SERVERS[server].log_channel)
+    {
+        const owners = await ownersOf (channel).catch (() => new Map ());
+        for (const owner of owners.values ())
+        {
+            logChannelOwnerRights (server, channel, owner, true, true);
+            console.log ('[' + (d()) + '] ' + owner.user.username + ' лишился прав в ' + channel.name + ' [удаление канала]');
+        }
+    }
 });
 
 client.on ('channelUpdate', async (oldChannel, newChannel) =>
@@ -4536,9 +4551,9 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
     const server = guild.id;
     if (server in SERVERS && SERVERS[server].allow)
     {
+        const log_channel = SERVERS[server].log_channel;
         if (newChannel.type === ChannelType.GuildVoice)
         {
-            let log_channel = SERVERS[server].log_channel;
             let oldOwners = await ownersOf (oldChannel);
             let owners = await ownersOf (newChannel);
             if (oldChannel.name !== newChannel.name)
@@ -4600,33 +4615,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                                     server, owner
                                 )
                                 .catch (console.error);
-                                if (log_channel)
-                                {
-                                    let log_text = `${owner.user}` + ' **получает** 💪 права на канал `' + code(cc(newChannel)) + '` 🟩';
-                                    logTo (log_channel).send
-                                    (
-                                        {
-                                            embeds:
-                                            [
-                                                {
-                                                    author:
-                                                    {
-                                                        name: uuu (owner),
-                                                        icon_url: owner.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
-                                                    },
-                                                    color: 0x0000FF,
-                                                    description: log_text,
-                                                    footer:
-                                                    {
-                                                        text: SERVERS[server].name,
-                                                    },
-                                                    timestamp: dt(),
-                                                },
-                                            ]
-                                        }
-                                    )
-                                    .catch (console.error);
-                                }
+                                logChannelOwnerRights (server, newChannel, owner, false);
                                 console.log ('[' + (d()) + '] ' + owner.user.username + ' получил права в ' + newChannel.name);
                             }
                         )
@@ -4638,6 +4627,12 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                 }
                 else
                 {
+                    if (oldOwners.has (id))
+                    {
+                        const lostOwner = oldOwners.get (id);
+                        logChannelOwnerRights (server, newChannel, lostOwner, true);
+                        console.log ('[' + (d()) + '] ' + lostOwner.user.username + ' лишился прав в ' + newChannel.name);
+                    }
                     await modNick
                     (
                         server, member
