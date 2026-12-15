@@ -152,6 +152,8 @@
 
       "role_for_manage_comment": "Роль, у которой в личных каналах есть право ManageRoles/MoveMembers (её видят владельцы каналов). Пусто -- не выдавать.",
       "role_for_manage": "ID_РОЛИ",
+      "role_for_manage_toggle_comment": "true (по умолчанию, можно не указывать) -- как было: права ManageRoles/MoveMembers при получении управления каналом получает только человек с ролью role_for_manage. false -- эти права даются всем владельцам канала, как будто роль role_for_manage есть у каждого (саму роль можно не задавать). Ключа нет -- как true; мусор в ключе -- тоже как true (об этом скажет [config]).",
+      "role_for_manage_toggle": true,
       "role_for_no_speak_comment": "Роли-запреты (по одной): выдаются владельцу канала, когда он настроил запрет в своём канале. Пусто -- не использовать.",
       "role_for_no_speak": "ID_РОЛИ",
       "role_for_no_stream": "ID_РОЛИ",

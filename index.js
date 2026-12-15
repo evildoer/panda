@@ -4255,6 +4255,20 @@ async function ownersOf (channel)
     return owners;
 }
 
+// v2.209 -- role_for_manage_toggle: true (по умолчанию) -- доп. права ManageRoles/MoveMembers
+// получает только человек с ролью role_for_manage, как было; false -- эти права даются всем
+// владельцам канала, как будто роль role_for_manage есть у каждого.
+function roleForManageAll (server)
+{
+    return !!SERVERS[server] && SERVERS[server].role_for_manage_toggle === false;
+}
+function roleForManageExtra (server, member)
+{
+    if (roleForManageAll (server)) return true;
+    const role = SERVERS[server] ? SERVERS[server].role_for_manage : '';
+    return !!(role && member && member.roles && member.roles.cache.has (String (role)));
+}
+
 function isStaff (server, member)
 {
     return !!member &&
@@ -4444,15 +4458,16 @@ var bitrate = 64;
                 let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
+                    const canManage = roleForManageExtra (server, owner);
                     newChannel.permissionOverwrites.edit
                     (
                         id,
                         {
-                              ManageRoles: owner.roles.cache.has (SERVERS[server].role_for_manage) ? true : null,
+                              ManageRoles: canManage ? true : null,
                                      Speak: true,
                               MuteMembers: true,
                             DeafenMembers: true,
-                              MoveMembers: owner.roles.cache.has (SERVERS[server].role_for_manage) ? true : null,
+                              MoveMembers: canManage ? true : null,
                         }
                     )
                     .then
@@ -4557,15 +4572,16 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     if (!oldOwners.has (id))
                     {
                         let owner = member;
+                        const canManage = roleForManageExtra (server, owner);
                         newChannel.permissionOverwrites.edit
                         (
                             id,
                             {
-                                ManageRoles: owner.roles.cache.has (SERVERS[server].role_for_manage) ? true : null,
+                                ManageRoles: canManage ? true : null,
                                          Speak: true,
                                   MuteMembers: true,
                                 DeafenMembers: true,
-                                MoveMembers: owner.roles.cache.has (SERVERS[server].role_for_manage) ? true : null,
+                                MoveMembers: canManage ? true : null,
                             }
                         )
                         .then
@@ -6917,8 +6933,8 @@ function configSanityIssues ()
         if (typeof s.allow !== 'boolean')
             out.push ('сервер ' + nm + ': allow = ' + JSON.stringify (s.allow) + ': ожидается true или false (без кавычек) -- ' +
                 'такое значение считаю ВЫКЛЮЧЕННЫМ: экземпляр не обслуживается');
-        boolKeys (s, 'сервер ' + nm, ['welcome_prefix', 'save_roles', 'show_owner_hoster', 'show_owner_server',
-                                      'onLeaveBanRealy', 'onEnterBanRealy']);
+        boolKeys (s, 'сервер ' + nm, ['welcome_prefix', 'save_roles', 'role_for_manage_toggle',
+                                      'show_owner_hoster', 'show_owner_server', 'onLeaveBanRealy', 'onEnterBanRealy']);
         if (idOk (s.welcome_message) && !idOk (s.welcome_channel))
             out.push ('сервер ' + nm + ': welcome_message задан, а welcome_channel пуст/неверен -- ' +
                 'сообщение с правилами найти негде, приветствие новичкам ВЫКЛЮЧЕНО');
@@ -6942,6 +6958,7 @@ function configSanityIssues ()
                          'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'])
         {
             if (!has (s[key])) continue;
+            if (key === 'role_for_manage' && roleForManageAll (server)) continue;
             if (!idOk (s[key]))
                 out.push ('сервер ' + nm + ': ' + key + ' = "' + s[key] + '": не похоже на id роли -- ' +
                     'настройка молча не работает');
@@ -7063,7 +7080,7 @@ const CONFIG_ORDER = {
         ['role_admin', 'role_moder', 'role_dj'],
         ['temp_category', 'temp_lobby'],
         ['tag_add', 'tag'],
-        ['role_for_manage', 'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'],
+        ['role_for_manage', 'role_for_manage_toggle', 'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'],
         ['welcome_channel', 'welcome_message', 'welcome_prefix', 'welcome_public_channel', 'welcome_public_message'],
         ['queue_page', 'onLeaveBanTimeout', 'onLeaveBanRealy', 'onEnterBanRealy'],
         ['save_roles', 'save_roles_days', 'save_roles_exclude'],
@@ -7253,8 +7270,8 @@ const APP_ID_FOR_REGISTER = TOKEN_APP_ID || CONFIG_APP_ID || null;
 const APP_ID_MISMATCH = !!(CONFIG_APP_ID && TOKEN_APP_ID && CONFIG_APP_ID !== TOKEN_APP_ID);
 
 const SERVER_TUNED_KEYS = ['name', 'log_channel', 'pipe_channel_source', 'pipe_channel_target',
-    'channel_common', 'deaf_exempt', 'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_no_speak',
-    'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat', 'temp_category', 'temp_lobby',
+    'channel_common', 'deaf_exempt', 'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_manage_toggle',
+    'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat', 'temp_category', 'temp_lobby',
     'welcome_channel', 'welcome_message', 'welcome_public_channel', 'owner_server',
     'onLeaveBanTimeout', 'onLeaveBanRealy', 'onEnterBanRealy', 'save_roles', 'save_roles_days',
     'bans_history_days', 'queue_page', 'tag_add', 'tag'];
@@ -7319,6 +7336,7 @@ async function checkConfigChannels (server)
     {
         let id = SERVERS[server][key];
         if (!id) continue;
+        if (key === 'role_for_manage' && roleForManageAll (server)) continue;
         if (!guild.roles.cache.get (String (id)))
             console.error ('[config] ' + key + ' = ' + id + ': такой роли на сервере нет -- ' +
                 'настройка молча не работает');
@@ -14255,6 +14273,8 @@ function configCli ()
                          'temp_category', 'temp_lobby', 'welcome_channel', 'welcome_message',
                          'welcome_public_channel', 'welcome_public_message', 'owner_server'])
             row (k, orDash (s[k]), has (k) ? 'config.json' : '-- (в файле нет)');
+        row ('role_for_manage_toggle', roleForManageAll (id) ? 'нет -- доп. права всем владельцам канала' : 'да -- только с ролью role_for_manage',
+            has ('role_for_manage_toggle') ? 'config.json' : 'по умолчанию (да)');
         row ('tag_add (ключ в нике)', YN (tagEnabled (id)),
             s.tag_add === undefined || s.tag_add === null ? 'по умолчанию (не ставится)'
                 : (typeof s.tag_add === 'boolean' ? 'config.json' : 'config.json (мусор -- выкл, см. замечания)'));
