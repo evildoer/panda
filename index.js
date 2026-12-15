@@ -4968,11 +4968,12 @@ const VOICE_ROOM_RULES =
 //                       ищем комнату по личному запрету, снимаем запрет и рассказываем;
 //   'права канала (вне комнаты)' -- v2.173: правку прав канала сделали руками, а человека в этой комнате
 //                       нет (он в другой комнате или вне голосового): менять нечего, только рассказываем.
+// dmToggle: true -- у этих источников ЛС можно выключить ключом channel_rights_dm_toggle (журнал остаётся).
 const VOICE_ROOM_SOURCES =
 {
     'переезд':        { tell: false, audit: false, note: '' },
-    'права канала':   { tell: true,  audit: false, note: '(права канала изменились)' },
-    'права канала (вне комнаты)': { tell: true, audit: false, note: '(права канала изменились)' },
+    'права канала':   { tell: true,  audit: false, note: '(права канала изменились)', dmToggle: true },
+    'права канала (вне комнаты)': { tell: true, audit: false, note: '(права канала изменились)', dmToggle: true },
     'кнопка':         { tell: true,  audit: true,  note: '' },
     'вне голосового': { tell: true,  audit: false, note: '(снято вне голосового)' },
 };
@@ -5037,33 +5038,35 @@ async function voiceRoomTell (source, state, r, on, room, o)
                 ((state.member && state.member.user) ? state.member : null);
         if (!member || !member.user) return;
         const owners = opt.owners || await ownersOf (room).catch (() => null);
-        const src = VOICE_ROOM_SOURCES[source] || {};
+                const src = VOICE_ROOM_SOURCES[source] || {};
         const words = voiceRoomWords (r, on, room);
-        const rightsEdit = source === 'права канала' || source === 'права канала (вне комнаты)';
-        const dmOff = rightsEdit && !channelRightsDmOn (room.guild.id);
-        if (dmOff)
-            console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ЛС ' + uuu (member) +
-                ' не отправляю -- channel_rights_dm_toggle: false (правка прав канала в «' + code (cc (room)) + '»)');
-        else if (!member.user.bot)
+        if (!member.user.bot)
         {
-            try
+            if (src.dmToggle && !channelRightsDmOn (room.guild.id))
+                console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ЛС ' + uuu (member) +
+                    ' не отправляю -- channel_rights_dm_toggle: false (правка прав канала в «' + code (cc (room)) + '»)');
+            else
             {
-                await member.send
-                ({
-                    embeds:
-                    [{
-                        color: on ? r.colorOn : r.colorOff,
-                        description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners) + '\n' +
-                            'Подробности смотрите в журнале аудита.',
-                    }],
-                });
-                console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: написал ' + uuu (member) +
-                    ' в личку -- ограничение в «' + code (cc (room)) + '» ' + voiceRoomWhy (source, r, on));
-            }
-            catch (e)
-            {
-                console.error ('[voice] ' + r.kind + ' по комнате: в личку не написалось (' + oneLine (e && e.message) +
-                    ') -- человек об этом узнает из журнала сервера и журнала аудита');
+                try
+                {
+                    await member.send
+                    (
+                        {
+                            embeds:
+                            [{
+                                color: on ? r.colorOn : r.colorOff,
+                                description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners) + '\n' +
+                                    'Подробности смотрите в журнале аудита.',
+                            }],
+                        });
+                    console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: написал ' + uuu (member) +
+                        ' в личку -- ограничение в «' + code (cc (room)) + '» ' + voiceRoomWhy (source, r, on));
+                }
+                catch (e)
+                {
+                    console.error ('[voice] ' + r.kind + ' по комнате: в личку не написалось (' + oneLine (e && e.message) +
+                        ') -- человек об этом узнает из журнала сервера и журнала аудита');
+                }
             }
         }
         const server = room.guild.id;
