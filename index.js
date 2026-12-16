@@ -5182,7 +5182,11 @@ async function voiceRoomSync (source, state, r, on, room, o)
 // человеку и staff (так делает только ручная правка: при переезде он сам видел, куда заходит, а из вкладки
 // «Права доступа» -- не видел ничего). Сам разбор и все слова -- в едином слое (voiceRoomSync/voiceRoomTell),
 // здесь остаются подробности события -- они разные у переезда и у ручной правки.
-function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = null)
+// v2.214: при ручной правке (channelUpdate) оба канала для проверки -- из самого события: newChannel
+// (в нём уже новый запрет) и oldChannel (снимок до правки). vs.channel здесь не использую: у VoiceState
+// он читает guild.channels.cache и в живом логе именно эта проверка видела «ограничения нет», хотя
+// newChannel запрет уже содержал.
+function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = null, oldRoom = null)
 {
     const uid = newState.id;
     const who = newState.member ? uuu (newState.member) : String (uid);
@@ -5204,7 +5208,9 @@ function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = 
             continue;
         }
         if (!newState[r.cur]) continue;                // тут ограничения нет и снимать нечего
-        const left = voiceRoomRestriction (oldState, uid, r.flag);
+        const left = oldRoom
+            ? (voiceRoomDenyOf (oldRoom, uid, r.flag) ? voiceRoomName (oldRoom) : '')
+            : voiceRoomRestriction (oldState, uid, r.flag);
         voiceRoomSync (source, newState, r, false, channel,
         {
             line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' в ' + here + ' ' + r.done +
@@ -5315,7 +5321,7 @@ async function voiceRoomRightsEdit (guild, oldChannel, newChannel)
                 if (!done.has (uid))                 // этот шаг сводит оба вида сразу -- значит, один раз на человека
                 {
                     done.add (uid);
-                    voiceRoomMuteSync (vs, vs, 'права канала изменились', true, newChannel);
+                    voiceRoomMuteSync (vs, vs, 'права канала изменились', true, newChannel, oldChannel);
                 }
                 continue;
             }
