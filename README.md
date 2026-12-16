@@ -37,9 +37,11 @@ ffmpeg и yt-dlp приезжают вместе с пакетами (в `packag
 
 - **Владельцы каналов.** Владелец и 🔑 определяются только по личным правам участника в канале:
   **лично** дано любое из 5 прав: `ManageChannels`, `ManageRoles`, `MuteMembers`, `DeafenMembers`,
-  `MoveMembers`. Права от ролей, `@everyone` и администратора владельцем не считаются и 🔑 не дают. Бот даёт владельцу
-  право говорить, мутить и глушить; `ManageRoles` и `MoveMembers` -- по роли `role_for_manage`, а
-  при `role_for_manage_toggle: false` -- всем владельцам. Выдача и снятие прав, а также удаление
+  `MoveMembers`. Права от ролей, `@everyone` и администратора владельцем не считаются и 🔑 не дают.
+  Если участнику лично дано `ManageChannels` (создал канал или владелец выдал управление каналом
+  другому), бот сам добавляет остальные права владельца: `ManageRoles`, `MuteMembers`,
+  `DeafenMembers`, `MoveMembers` -- все 5. Право `Speak` («Говорить») бот не трогает; если дано
+  другое право без `ManageChannels`, остальные он не добавляет. Выдача и снятие прав, а также удаление
   канала пишутся в `log_channel` и консоль; при удалении в записи есть `(удаление канала)`. Ключ 🔑
   (символ задаётся ключом `tag`) ставится только при `tag_add: true` -- по умолчанию выключено;
   у staff (ADM/MOD) его не бывает.
@@ -325,7 +327,7 @@ Content; слэш-команды работают и без него.
   `cache_dir`, `cache_short_max_minutes`, `cache_long_sets`, `cache_max_mb`, `cache_keep_played` -- аудио на диске; `queue_check`, `queue_check_depth`, `queue_check_gap_ms` -- проверка очереди;
   `queue_live_ms` -- как часто обновляется сообщение `/queue`; `history_len`, `history_tracks` -- история добавлений; `playlist_max` -- сколько треков брать из плейлиста за раз; `net_wait_ms` -- сколько ждать сеть; `normalize` и `filter` -- громкость;
   `channel_status` -- писать ли статус в шапку канала; `ytdlp_*` -- обновление yt-dlp.
-- **Сервер (`SERVERS`):** `allow` -- обслуживать ли этот сервер (`true` или `false`); `name` -- название для логов и подписи журнала; `log_channel` -- текстовый канал-журнал; `role_admin`, `role_moder`, `role_dj` -- роли; `role_for_manage` и `role_for_manage_toggle` -- кому из владельцев каналов давать `ManageRoles`/`MoveMembers`; `channel_rights_dm_toggle` -- слать ли ЛС при ручной правке прав канала; `temp_category` и `temp_lobby` -- личные temp-каналы; `role_for_no_speak`, `role_for_no_stream`, `role_for_no_media`, `role_for_no_chat` -- роли-запреты; `queue_page` -- сколько треков на странице очереди; `channel_common` -- канал жалоб; `deaf_exempt` -- каналы, где глухота никого не наказывает; `welcome_channel`, `welcome_message`, `welcome_public_channel`, `welcome_public_message`, `welcome_prefix` -- приветствие; `tag` и `tag_add` -- ключ владельца канала; `onLeaveBanTimeout`, `onLeaveBanRealy`, `onEnterBanRealy` -- таймаут за выход; `save_roles`, `save_roles_days`, `save_roles_exclude` -- возврат ролей; `bans_history_days` -- срок истории наказаний; `owner_server`, `show_owner_server`, `show_owner_hoster` -- контакты в справке; `show_privacy_url` -- показывать ли адрес политики; `pipe_channel_source` и `pipe_channel_target` -- канал для пересылки сообщений и её приёмник.
+- **Сервер (`SERVERS`):** `allow` -- обслуживать ли этот сервер (`true` или `false`); `name` -- название для логов и подписи журнала; `log_channel` -- текстовый канал-журнал; `role_admin`, `role_moder`, `role_dj` -- роли; `role_for_manage` и `role_for_manage_toggle` -- оставлены для совместимости (на выдачу прав больше не влияют: все 5 прав выдаются при личном `ManageChannels`); `channel_rights_dm_toggle` -- слать ли ЛС при ручной правке прав канала; `temp_category` и `temp_lobby` -- личные temp-каналы; `role_for_no_speak`, `role_for_no_stream`, `role_for_no_media`, `role_for_no_chat` -- роли-запреты; `queue_page` -- сколько треков на странице очереди; `channel_common` -- канал жалоб; `deaf_exempt` -- каналы, где глухота никого не наказывает; `welcome_channel`, `welcome_message`, `welcome_public_channel`, `welcome_public_message`, `welcome_prefix` -- приветствие; `tag` и `tag_add` -- ключ владельца канала; `onLeaveBanTimeout`, `onLeaveBanRealy`, `onEnterBanRealy` -- таймаут за выход; `save_roles`, `save_roles_days`, `save_roles_exclude` -- возврат ролей; `bans_history_days` -- срок истории наказаний; `owner_server`, `show_owner_server`, `show_owner_hoster` -- контакты в справке; `show_privacy_url` -- показывать ли адрес политики; `pipe_channel_source` и `pipe_channel_target` -- канал для пересылки сообщений и её приёмник.
 
 Значения по умолчанию и пояснение к каждому ключу -- в `config.example.json`; что бот взял на самом
 деле -- `node . config`.

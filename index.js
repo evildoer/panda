@@ -1925,7 +1925,7 @@ const STARTUP_DM_TEXT =
     'Если в канале никого, музыка встаёт на паузу и продолжается, когда кто-то зашёл: бот помнит и трек, и место в нём -- перезапуск и обрыв связи их не сбрасывают.\n' +
     '\n' +
     '🔑 **Свой голосовой канал**\n' +
-    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Владельцу бот выдаёт права в канале и ставит ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
+    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет остальные 4 права владельца; «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
     '\n' +
     '🛡️ **Что бот делает сам**\n' +
     '• мут и глухота действуют только в том канале, где выданы: в других говорить можно, а вернёшься -- ограничение на месте\n' +
@@ -4239,6 +4239,37 @@ function hasOwnerRights (allow)
     return !!allow && OWNER_RIGHTS.some (flag => allow.has (flag));
 }
 
+// v2.218: все 5 прав владельца (без Speak) пакетом -- только если участнику ЛИЧНО дано
+// ManageChannels (создал канал или владелец выдал управление каналом другому). «Говорить» (Speak)
+// бот не трогает; если дано другое право без ManageChannels, остальные не добавляются.
+const OWNER_BUNDLE =
+{
+    ManageChannels: true,
+    ManageRoles: true,
+    MuteMembers: true,
+    DeafenMembers: true,
+    MoveMembers: true,
+};
+function hasPersonalManageChannel (channel, uid)
+{
+    const ow = channel && channel.permissionOverwrites
+        ? channel.permissionOverwrites.cache.get (uid) : null;
+    return !!(ow && ow.type === 1 && ow.allow && ow.allow.has (PermissionsBitField.Flags.ManageChannels));
+}
+function ownerBundlePatch (channel, uid)
+{
+    if (!hasPersonalManageChannel (channel, uid)) return null;
+    const ow = channel.permissionOverwrites.cache.get (uid);
+    const rest = [
+        PermissionsBitField.Flags.ManageRoles,
+        PermissionsBitField.Flags.MuteMembers,
+        PermissionsBitField.Flags.DeafenMembers,
+        PermissionsBitField.Flags.MoveMembers,
+    ];
+    if (!rest.some (flag => !ow.allow.has (flag))) return null;
+    return OWNER_BUNDLE;
+}
+
 async function ownersOf (channel)
 {
     var owners = channel
@@ -4305,15 +4336,11 @@ function logChannelOwnerRights (server, channel, owner, lost = false, deleted = 
 // v2.209 -- role_for_manage_toggle: true (по умолчанию) -- доп. права ManageRoles/MoveMembers
 // получает только человек с ролью role_for_manage, как было; false -- эти права даются всем
 // владельцам канала, как будто роль role_for_manage есть у каждого.
+// v2.218: на выдачу больше не влияет -- все 5 прав владельца выдаются при личном ManageChannels
+// (см. OWNER_BUNDLE); функции оставлены для проверки и показа старых ключей конфига.
 function roleForManageAll (server)
 {
     return !!SERVERS[server] && SERVERS[server].role_for_manage_toggle === false;
-}
-function roleForManageExtra (server, member)
-{
-    if (roleForManageAll (server)) return true;
-    const role = SERVERS[server] ? SERVERS[server].role_for_manage : '';
-    return !!(role && member && member.roles && member.roles.cache.has (String (role)));
 }
 
 // v2.210 -- channel_rights_dm_toggle: true (по умолчанию) -- при ручной правке прав канала
@@ -4504,18 +4531,11 @@ var bitrate = 64;
                 let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
-                    const canManage = roleForManageExtra (server, owner);
-                    newChannel.permissionOverwrites.edit
-                    (
-                        id,
-                        {
-                              ManageRoles: canManage ? true : null,
-                                     Speak: true,
-                              MuteMembers: true,
-                            DeafenMembers: true,
-                              MoveMembers: canManage ? true : null,
-                        }
-                    )
+                    const patch = ownerBundlePatch (newChannel, id);
+                    const applied = patch
+                        ? newChannel.permissionOverwrites.edit (id, patch)
+                        : Promise.resolve (newChannel);
+                    applied
                     .then
                     (
                         async channel =>
@@ -4598,38 +4618,38 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
             {
                 if (owners.has (id))
                 {
-                    if (!oldOwners.has (id))
+                    const freshOwner = !oldOwners.has (id);
+                    const patch = ownerBundlePatch (newChannel, id);
+                    if (patch)
                     {
-                        let owner = member;
-                        const canManage = roleForManageExtra (server, owner);
-                        newChannel.permissionOverwrites.edit
-                        (
-                            id,
-                            {
-                                ManageRoles: canManage ? true : null,
-                                         Speak: true,
-                                  MuteMembers: true,
-                                DeafenMembers: true,
-                                MoveMembers: canManage ? true : null,
-                            }
-                        )
+                        newChannel.permissionOverwrites.edit (id, patch)
                         .then
                         (
                             async channel =>
                             {
                                 await modNick
                                 (
-                                    server, owner
+                                    server, member
                                 )
                                 .catch (console.error);
-                                logChannelOwnerRights (server, newChannel, owner, false);
-                                console.log ('[' + (d()) + '] ' + owner.user.username + ' получил права в ' + newChannel.name);
+                                if (freshOwner)
+                                {
+                                    logChannelOwnerRights (server, newChannel, member, false);
+                                    console.log ('[' + (d()) + '] ' + member.user.username + ' получил права в ' + newChannel.name);
+                                }
                             }
                         )
                         .catch (e => console.error ('[channelUpdate] ошибка прав канала: ' + e.message));
                     }
-                    else
+                    else if (freshOwner)
                     {
+                        await modNick
+                        (
+                            server, member
+                        )
+                        .catch (console.error);
+                        logChannelOwnerRights (server, newChannel, member, false);
+                        console.log ('[' + (d()) + '] ' + member.user.username + ' получил права в ' + newChannel.name);
                     }
                 }
                 else
@@ -6820,6 +6840,7 @@ async function tempCreateFor (server, member)
                     allow:
                     [
                         PermissionsBitField.Flags.ManageChannels,
+                        PermissionsBitField.Flags.ManageRoles,
                         PermissionsBitField.Flags.MoveMembers,
                         PermissionsBitField.Flags.MuteMembers,
                         PermissionsBitField.Flags.DeafenMembers,
