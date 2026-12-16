@@ -1925,7 +1925,7 @@ const STARTUP_DM_TEXT =
     'Если в канале никого, музыка встаёт на паузу и продолжается, когда кто-то зашёл: бот помнит и трек, и место в нём -- перезапуск и обрыв связи их не сбрасывают.\n' +
     '\n' +
     '🔑 **Свой голосовой канал**\n' +
-    'Создал свой канал -- ты его владелец: бот выдаёт права и ставит ключ в ник (по умолчанию 🔑). Ключ = права в этом канале есть; у админов и модеров ключа нет -- у них права и так.\n' +
+    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Владельцу бот выдаёт права в канале и ставит ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
     '\n' +
     '🛡️ **Что бот делает сам**\n' +
     '• мут и глухота действуют только в том канале, где выданы: в других говорить можно, а вернёшься -- ограничение на месте\n' +
@@ -5092,8 +5092,7 @@ async function voiceRoomTell (source, state, r, on, room, o)
                             embeds:
                             [{
                                 color: on ? r.colorOn : r.colorOff,
-                                description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners) + '\n' +
-                                    'Подробности смотрите в журнале аудита.',
+                                description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners),
                             }],
                         });
                     console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: написал ' + uuu (member) +
@@ -5122,7 +5121,7 @@ async function voiceRoomTell (source, state, r, on, room, o)
                     // серый -- ЛС не ушло из-за channel_rights_dm_toggle: человек мог не узнать об ограничении
                     color: (dmOff && !member.user.bot) ? 0x808080 : (on ? r.colorOn : r.colorOff),
                     description: u (state.id) + ' ' + words + (src.note ? ' ' + src.note : '') + '\n' +
-                        voiceRoomOwnersLine (owners) + '\nПодробности смотрите в журнале аудита.',
+                        voiceRoomOwnersLine (owners),
                     footer: { text: SERVERS[server].name },
                     timestamp: dt (),
                 }],
