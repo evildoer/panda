@@ -4275,7 +4275,7 @@ function logChannelOwnerRights (server, channel, owner, lost = false, deleted = 
     const log_channel = SERVERS[server] ? SERVERS[server].log_channel : '';
     if (!log_channel) return;
     const log_text = `${owner.user}` + (lost
-        ? ' **лишился** ❌ прав на канал `' + code (cc (channel)) + '` 🟥' + (deleted ? ' [удаление канала]' : '')
+        ? ' **лишился** ❌ прав на канал `' + code (cc (channel)) + '` 🟥' + (deleted ? ' (удаление канала)' : '')
         : ' **получает** 💪 права на канал `' + code (cc (channel)) + '` 🟩');
     logTo (log_channel).send
     (
@@ -4395,7 +4395,7 @@ async function modNick (server, member)
             {
                 if (nick.startsWith (tag))
                 {
-                    console.log ('[' + (d()) + '] [nick] -' + tag + ' (staff) ' + member.user.username);
+                    console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (staff) ' + member.user.username);
                     await setNickLogged (member, nickWithoutTag (server, nick), server)
                         .catch (e => console.error ('[nick] ошибка смены ника: ' + e.message));
                 }
@@ -4409,8 +4409,8 @@ async function modNick (server, member)
                 if (!nick.startsWith (tag))
                 {
                     const nickNew = nickWithTag (server, nickWithoutTag (server, nick));
-                    console.log ('[' + (d()) + '] [nick] +' + tag + ' ' + member.user.username + ' в ' + member.voice.channel.name +
-                        (nickNew !== tag + nick ? ' (ник укоротил справа: "' + nick + '" -> "' + nickNew + '")' : ''));
+                    console.log ('[' + (d()) + '] [nick] выдал ключ ' + tag + ' ' + member.user.username + ' в ' + member.voice.channel.name +
+                        (nickNew !== tag + nick ? ' (ник укоротил справа: было "' + nick + '", стало "' + nickNew + '")' : ''));
                     await setNickLogged (member, nickNew, server)
                         .catch (e => console.error ('[nick] ошибка смены ника: ' + e.message));
                 }
@@ -4420,7 +4420,7 @@ async function modNick (server, member)
                 const nickNew = nickWithoutTag (server, nick);
                 if (nickNew !== nick)
                 {
-                    console.log ('[' + (d()) + '] [nick] -' + tag + ' ' + member.user.username);
+                    console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + member.user.username);
                     await setNickLogged (member, nickNew, server)
                         .catch (e => console.error ('[nick] ошибка смены ника: ' + e.message));
                 }
@@ -4547,7 +4547,7 @@ client.on ('channelDelete', async (channel) =>
         for (const owner of owners.values ())
         {
             logChannelOwnerRights (server, channel, owner, true, true);
-            console.log ('[' + (d()) + '] ' + owner.user.username + ' лишился прав в ' + channel.name + ' [удаление канала]');
+            console.log ('[' + (d()) + '] ' + owner.user.username + ' лишился прав в ' + channel.name + ' (удаление канала)');
         }
     }
 });
@@ -4853,16 +4853,16 @@ function logVoiceEvent (oldState, newState)
         let who = uuu (newState.member);
         let nm = (st) => st.channel ? ('«' + st.channel.name + '»') : ('[канал ' + st.channelId + ']');
         let o = oldState.channelId, n = newState.channelId;
-        if      (!o && n)           console.log ('[' + (d()) + '] [voice] + ' + who + ' -> ' + nm (newState));
+        if      (!o && n)           console.log ('[' + (d()) + '] [voice] вошёл в голосовой: ' + who + ' ' + nm (newState));
         else if (o && !n)
         {
-            console.log ('[' + (d()) + '] [voice] - ' + who + ' <- ' + nm (oldState));
+            console.log ('[' + (d()) + '] [voice] вышел из голосового: ' + who + ' ' + nm (oldState));
             byWhom (newState.guild, AuditLogEvent.MemberDisconnect, 'выкинул из голосового ' + who);
         }
         else if (o && n && o !== n)
         {
-            console.log ('[' + (d()) + '] [voice] > ' + who + ': ' + nm (oldState) + ' -> ' + nm (newState));
-            byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ': ' + nm (oldState) + ' -> ' + nm (newState));
+            console.log ('[' + (d()) + '] [voice] перешёл: ' + who + ' из ' + nm (oldState) + ' в ' + nm (newState));
+            byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из ' + nm (oldState) + ' в ' + nm (newState));
         }
         if (oldState.selfMute  !== newState.selfMute)
             console.log ('[' + (d()) + '] [voice] микрофон '  + (newState.selfMute  ? 'ВЫКЛ' : 'ВКЛ') + ': ' + who + ' ' + nm (newState));
@@ -6773,15 +6773,15 @@ async function sweepNicks (server)
             if (hasTag === wantTag) { nickSetMark (server, vs.id, hasTag); continue; }
             if (wantTag)
                 await setNickLogged (member, nickWithTag (server, nickWithoutTag (server, nick)), server)
-                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] +' + tag + ' (sweep) ' + member.user.username + ' в ' + channel.name); })
+                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] выдал ключ ' + tag + ' (sweep) ' + member.user.username + ' в ' + channel.name); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + member.user.username + ': ' + e.message));
             else
                 await setNickLogged (member, nickWithoutTag (server, nick), server)
-                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] -' + tag + ' ' + (isStaff (server, member) ? '(staff) ' : '(sweep) ') + member.user.username); })
+                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (isStaff (server, member) ? '(staff) ' : '(sweep) ') + member.user.username); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + member.user.username + ': ' + e.message));
         }
         if (DEBUG && checked > 0 && (added > 0 || removed > 0))
-            console.log ('[' + (d()) + '] [nick][sweep] проверено ' + checked + ' в голосе: +' + added + '/-' + removed + ' ключей');
+            console.log ('[' + (d()) + '] [nick][sweep] проверено ' + checked + ' в голосе: выдал ключей ' + added + ', снял ' + removed);
     }
     catch (e)
     {
@@ -6842,7 +6842,7 @@ async function tempCreateFor (server, member)
         let nick = member.nickname || member.user.username;
         if (!nickHasTag (server, nick))
             await setNickLogged (member, nickWithTag (server, nickWithoutTag (server, nick)), server)
-                .then (() => console.log ('[' + (d()) + '] [nick] +' + tempTag + ' (temp) ' + member.user.username))
+                .then (() => console.log ('[' + (d()) + '] [nick] выдал ключ ' + tempTag + ' (temp) ' + member.user.username))
                 .catch (e => console.error ('[temp] ошибка смены ника: ' + e.message));
     }
     await tempSweep (server);
