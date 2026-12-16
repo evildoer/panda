@@ -1925,7 +1925,7 @@ const STARTUP_DM_TEXT =
     'Если в канале никого, музыка встаёт на паузу и продолжается, когда кто-то зашёл: бот помнит и трек, и место в нём -- перезапуск и обрыв связи их не сбрасывают.\n' +
     '\n' +
     '🔑 **Свой голосовой канал**\n' +
-    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет остальные 4 права владельца; «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
+    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет мут и глухоту, а управление ролями и перенос участников -- если человеку выдана роль для управления (role_for_manage) или эта роль не ограничена настройкой сервера; «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
     '\n' +
     '🛡️ **Что бот делает сам**\n' +
     '• мут и глухота действуют только в том канале, где выданы: в других говорить можно, а вернёшься -- ограничение на месте\n' +
@@ -4239,35 +4239,38 @@ function hasOwnerRights (allow)
     return !!allow && OWNER_RIGHTS.some (flag => allow.has (flag));
 }
 
-// v2.218: все 5 прав владельца (без Speak) пакетом -- только если участнику ЛИЧНО дано
-// ManageChannels (создал канал или владелец выдал управление каналом другому). «Говорить» (Speak)
-// бот не трогает; если дано другое право без ManageChannels, остальные не добавляются.
-const OWNER_BUNDLE =
-{
-    ManageChannels: true,
-    ManageRoles: true,
-    MuteMembers: true,
-    DeafenMembers: true,
-    MoveMembers: true,
-};
+// v2.219: при личном ManageChannels (создал канал или владелец выдал управление каналом
+// другому) бот добавляет остальные права владельца. «Говорить» (Speak) бот не трогает; если дано
+// другое право без ManageChannels, остальные не добавляются. MuteMembers и DeafenMembers идут
+// всегда, ManageRoles и MoveMembers -- только по role_for_manage/role_for_manage_toggle
+// (roleForManageExtra), как и было.
 function hasPersonalManageChannel (channel, uid)
 {
     const ow = channel && channel.permissionOverwrites
         ? channel.permissionOverwrites.cache.get (uid) : null;
     return !!(ow && ow.type === 1 && ow.allow && ow.allow.has (PermissionsBitField.Flags.ManageChannels));
 }
-function ownerBundlePatch (channel, uid)
+function ownerBundleOf (server, member)
+{
+    const patch =
+    {
+        MuteMembers: true,
+        DeafenMembers: true,
+    };
+    if (roleForManageExtra (server, member))
+    {
+        patch.ManageRoles = true;
+        patch.MoveMembers = true;
+    }
+    return patch;
+}
+function ownerBundlePatch (server, channel, uid, member)
 {
     if (!hasPersonalManageChannel (channel, uid)) return null;
     const ow = channel.permissionOverwrites.cache.get (uid);
-    const rest = [
-        PermissionsBitField.Flags.ManageRoles,
-        PermissionsBitField.Flags.MuteMembers,
-        PermissionsBitField.Flags.DeafenMembers,
-        PermissionsBitField.Flags.MoveMembers,
-    ];
-    if (!rest.some (flag => !ow.allow.has (flag))) return null;
-    return OWNER_BUNDLE;
+    const bundle = ownerBundleOf (server, member);
+    if (!Object.keys (bundle).some (key => !ow.allow.has (PermissionsBitField.Flags[key]))) return null;
+    return bundle;
 }
 
 async function ownersOf (channel)
@@ -4336,11 +4339,15 @@ function logChannelOwnerRights (server, channel, owner, lost = false, deleted = 
 // v2.209 -- role_for_manage_toggle: true (по умолчанию) -- доп. права ManageRoles/MoveMembers
 // получает только человек с ролью role_for_manage, как было; false -- эти права даются всем
 // владельцам канала, как будто роль role_for_manage есть у каждого.
-// v2.218: на выдачу больше не влияет -- все 5 прав владельца выдаются при личном ManageChannels
-// (см. OWNER_BUNDLE); функции оставлены для проверки и показа старых ключей конфига.
 function roleForManageAll (server)
 {
     return !!SERVERS[server] && SERVERS[server].role_for_manage_toggle === false;
+}
+function roleForManageExtra (server, member)
+{
+    if (roleForManageAll (server)) return true;
+    const role = SERVERS[server] ? SERVERS[server].role_for_manage : '';
+    return !!(role && member && member.roles && member.roles.cache.has (String (role)));
 }
 
 // v2.210 -- channel_rights_dm_toggle: true (по умолчанию) -- при ручной правке прав канала
@@ -4531,7 +4538,7 @@ var bitrate = 64;
                 let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
-                    const patch = ownerBundlePatch (newChannel, id);
+                    const patch = ownerBundlePatch (server, newChannel, id, owner);
                     const applied = patch
                         ? newChannel.permissionOverwrites.edit (id, patch)
                         : Promise.resolve (newChannel);
@@ -4619,7 +4626,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                 if (owners.has (id))
                 {
                     const freshOwner = !oldOwners.has (id);
-                    const patch = ownerBundlePatch (newChannel, id);
+                    const patch = ownerBundlePatch (server, newChannel, id, member);
                     if (patch)
                     {
                         newChannel.permissionOverwrites.edit (id, patch)
@@ -6827,6 +6834,7 @@ async function tempCreateFor (server, member)
         return;
     }
     let name = '@' + (member.nickname || member.user.username);
+    const tempBundle = ownerBundleOf (server, member);
     let created = await guild.channels.create
     (
         {
@@ -6840,8 +6848,8 @@ async function tempCreateFor (server, member)
                     allow:
                     [
                         PermissionsBitField.Flags.ManageChannels,
-                        PermissionsBitField.Flags.ManageRoles,
-                        PermissionsBitField.Flags.MoveMembers,
+                        ...(tempBundle.ManageRoles ? [PermissionsBitField.Flags.ManageRoles] : []),
+                        ...(tempBundle.MoveMembers ? [PermissionsBitField.Flags.MoveMembers] : []),
                         PermissionsBitField.Flags.MuteMembers,
                         PermissionsBitField.Flags.DeafenMembers,
                         PermissionsBitField.Flags.Stream,
