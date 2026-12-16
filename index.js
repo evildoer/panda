@@ -5004,6 +5004,32 @@ function voiceRoomWhy (source, r, on)
     return '';
 }
 
+// v2.213: бот сам меняет права комнаты кнопкой мут/глухота, и Discord присылает channelUpdate на эту
+// правку. Без пометки обработчик channelUpdate принимал свою же правку за ручную и снимал только что
+// поставленный серверный мут (в живом логе: «выдано кнопкой» -> через 1-2 с «мут снят -- ограничения по
+// комнатам у него нет (права канала изменились)»). Свои правки помечаю на несколько секунд и
+// пропускаю в voiceRoomRightsEdit.
+const $voiceRoomSelfEdits = new Map ();     // 'channelId:uid' -> время, до которого правка своя
+const VOICE_ROOM_SELF_EDIT_MS = 6000;
+function voiceRoomSelfMark (room, uid)
+{
+    if (!room || !uid) return;
+    const now = Date.now ();
+    if ($voiceRoomSelfEdits.size > 200)
+        for (const [k, until] of $voiceRoomSelfEdits)
+            if (until < now) $voiceRoomSelfEdits.delete (k);
+    $voiceRoomSelfEdits.set (room.id + ':' + uid, now + VOICE_ROOM_SELF_EDIT_MS);
+}
+function voiceRoomSelfIs (room, uid)
+{
+    if (!room || !uid) return false;
+    const k = room.id + ':' + uid;
+    const until = $voiceRoomSelfEdits.get (k);
+    if (!until) return false;
+    if (Date.now () > until) { $voiceRoomSelfEdits.delete (k); return false; }
+    return true;
+}
+
 // Единственное место, где правится личный запрет в комнате: on -- поставить запрет, иначе снять.
 async function voiceRoomDeny (room, uid, r, on)
 {
@@ -5011,6 +5037,7 @@ async function voiceRoomDeny (room, uid, r, on)
     try
     {
         const patch = {}; patch[r.denyKey] = on ? false : null;
+        voiceRoomSelfMark (room, uid);
         await room.permissionOverwrites.edit (uid, patch);
         return true;
     }
@@ -5155,19 +5182,20 @@ async function voiceRoomSync (source, state, r, on, room, o)
 // человеку и staff (так делает только ручная правка: при переезде он сам видел, куда заходит, а из вкладки
 // «Права доступа» -- не видел ничего). Сам разбор и все слова -- в едином слое (voiceRoomSync/voiceRoomTell),
 // здесь остаются подробности события -- они разные у переезда и у ручной правки.
-function voiceRoomMuteSync (oldState, newState, note = '', tell = false)
+function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = null)
 {
     const uid = newState.id;
     const who = newState.member ? uuu (newState.member) : String (uid);
-    const here = voiceRoomName (newState.channel) || 'другой комнате';
+    const channel = room || newState.channel;      // при ручной правке -- сам обновлённый канал
+    const here = voiceRoomName (channel) || 'другой комнате';
     const source = tell ? 'права канала' : 'переезд';
     for (const r of VOICE_ROOM_RULES)
     {
-        if (voiceRoomRestriction (newState, uid, r.flag))
+        if (voiceRoomDenyOf (channel, uid, r.flag))
         {
             if (newState[r.cur]) continue;             // уже под ограничением -- ничего не делаем и не пишем
             const came = (oldState.channelId && oldState.channelId !== newState.channelId) ? voiceRoomName (oldState.channel) : '';
-            voiceRoomSync (source, newState, r, true, newState.channel,
+            voiceRoomSync (source, newState, r, true, channel,
             {
                 line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' снова ' + r.step + ' в ' + here +
                     (came ? ' (пришёл из ' + came + ')' : '') + (note ? ' (' + note + ')' : '') + ' -- тут ограничение; ' + r.free),
@@ -5176,11 +5204,11 @@ function voiceRoomMuteSync (oldState, newState, note = '', tell = false)
             continue;
         }
         if (!newState[r.cur]) continue;                // тут ограничения нет и снимать нечего
-        const room = voiceRoomRestriction (oldState, uid, r.flag);
-        voiceRoomSync (source, newState, r, false, newState.channel,
+        const left = voiceRoomRestriction (oldState, uid, r.flag);
+        voiceRoomSync (source, newState, r, false, channel,
         {
             line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' в ' + here + ' ' + r.done +
-                (room ? ' -- ограничение осталось в ' + room + ' и вернётся при заходе туда'
+                (left ? ' -- ограничение осталось в ' + left + ' и вернётся при заходе туда'
                       : (note ? ' -- ограничения по комнатам у него нет (' + note + ')'
                               : ' -- это был серверный ' + r.kind + ' без ограничения по комнате'))),
         })
@@ -5280,13 +5308,14 @@ async function voiceRoomRightsEdit (guild, oldChannel, newChannel)
     {
         for (const uid of voiceRoomTouchedByRights (oldChannel, newChannel, r.flag))
         {
+            if (voiceRoomSelfIs (newChannel, uid)) continue;   // v2.213: свою правку за ручную не считаю
             const vs = guild.voiceStates.cache.get (uid);
             if (vs && vs.channelId === newChannel.id)
             {
                 if (!done.has (uid))                 // этот шаг сводит оба вида сразу -- значит, один раз на человека
                 {
                     done.add (uid);
-                    voiceRoomMuteSync (vs, vs, 'права канала изменились', true);
+                    voiceRoomMuteSync (vs, vs, 'права канала изменились', true, newChannel);
                 }
                 continue;
             }
