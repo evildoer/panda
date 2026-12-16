@@ -5005,28 +5005,34 @@ function voiceRoomWhy (source, r, on)
 }
 
 // v2.213: бот сам меняет права комнаты кнопкой мут/глухота, и Discord присылает channelUpdate на эту
-// правку. Без пометки обработчик channelUpdate принимал свою же правку за ручную и снимал только что
-// поставленный серверный мут (в живом логе: «выдано кнопкой» -> через 1-2 с «мут снят -- ограничения по
-// комнатам у него нет (права канала изменились)»). Свои правки помечаю на несколько секунд и
-// пропускаю в voiceRoomRightsEdit.
-const $voiceRoomSelfEdits = new Map ();     // 'channelId:uid' -> время, до которого правка своя
+// правку. Раньше обработчик ручной правки принимал её за чужую и снимал только что поставленный
+// серверный мут (в живом логе: «выдано кнопкой» -> через 1-2 с «мут снят -- ограничения по комнатам у
+// него нет (права канала изменились)»).
+// v2.214 уже берёт канал из события, поэтому для мута в комнате пометка не нужна. Она осталась для
+// дублей и гонок: при снятии запрета у человека вне комнаты («вне голосового») его channelUpdate иначе
+// второй раз ушёл бы в voiceRoomRightsEdit как ручная правка (лишнее письмо и запись в журнале), и
+// когда channelUpdate приходит раньше обновления голосового состояния.
+// v2.215: пометка точная -- канал + участник + право + что поставили. Чужую правку того же человека
+// (другое право или другое значение) она не глушит.
+const $voiceRoomSelfEdits = new Map ();     // 'channelId:uid:denyKey' -> { until, deny }
 const VOICE_ROOM_SELF_EDIT_MS = 6000;
-function voiceRoomSelfMark (room, uid)
+function voiceRoomSelfMark (room, uid, denyKey, deny)
 {
-    if (!room || !uid) return;
+    if (!room || !uid || !denyKey) return;
     const now = Date.now ();
     if ($voiceRoomSelfEdits.size > 200)
-        for (const [k, until] of $voiceRoomSelfEdits)
-            if (until < now) $voiceRoomSelfEdits.delete (k);
-    $voiceRoomSelfEdits.set (room.id + ':' + uid, now + VOICE_ROOM_SELF_EDIT_MS);
+        for (const [k, rec] of $voiceRoomSelfEdits)
+            if (rec.until < now) $voiceRoomSelfEdits.delete (k);
+    $voiceRoomSelfEdits.set (room.id + ':' + uid + ':' + denyKey, { until: now + VOICE_ROOM_SELF_EDIT_MS, deny: !!deny });
 }
-function voiceRoomSelfIs (room, uid)
+function voiceRoomSelfIs (room, uid, denyKey, denyNow)
 {
-    if (!room || !uid) return false;
-    const k = room.id + ':' + uid;
-    const until = $voiceRoomSelfEdits.get (k);
-    if (!until) return false;
-    if (Date.now () > until) { $voiceRoomSelfEdits.delete (k); return false; }
+    if (!room || !uid || !denyKey) return false;
+    const k = room.id + ':' + uid + ':' + denyKey;
+    const rec = $voiceRoomSelfEdits.get (k);
+    if (!rec) return false;
+    if (Date.now () > rec.until) { $voiceRoomSelfEdits.delete (k); return false; }
+    if (!!denyNow !== rec.deny) { $voiceRoomSelfEdits.delete (k); return false; }
     return true;
 }
 
@@ -5037,7 +5043,7 @@ async function voiceRoomDeny (room, uid, r, on)
     try
     {
         const patch = {}; patch[r.denyKey] = on ? false : null;
-        voiceRoomSelfMark (room, uid);
+        voiceRoomSelfMark (room, uid, r.denyKey, on);
         await room.permissionOverwrites.edit (uid, patch);
         return true;
     }
@@ -5314,7 +5320,7 @@ async function voiceRoomRightsEdit (guild, oldChannel, newChannel)
     {
         for (const uid of voiceRoomTouchedByRights (oldChannel, newChannel, r.flag))
         {
-            if (voiceRoomSelfIs (newChannel, uid)) continue;   // v2.213: свою правку за ручную не считаю
+            if (voiceRoomSelfIs (newChannel, uid, r.denyKey, voiceRoomDenyOf (newChannel, uid, r.flag))) continue;   // v2.213/215: свою правку за ручную не считаю
             const vs = guild.voiceStates.cache.get (uid);
             if (vs && vs.channelId === newChannel.id)
             {
