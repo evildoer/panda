@@ -106,7 +106,7 @@
 // «[config] deaf_exempt = "Кабинет Уролога": такого канала на сервере нет -- проверь config.json»). Это просто
 // опция: имя сверяется в момент события по id ИЛИ по имени канала, и без такого канала она просто никого не
 // освобождает -- поломки нет, тревожить владельца незачем. Рабочие ключи (log_channel, pipe_channel_source,
-// pipe_channel_target, channel_common, temp_lobby) и роли по-прежнему проверяются: там пропажа канала ломает работу.
+// pipe_channel_target, channel_common) и роли по-прежнему проверяются: там пропажа канала ломает работу.
 // v2.153 -- по просьбе владельца: часовой блок [net] сжат с десятка строк до трёх -- «кто отвечает» (источники
 // с процентами ответов и скоростью, просевшие названы отдельно), «где запас» (сильнейшая зацепка с временем,
 // сколько держится, и первый шаг плана) и «что ждать» (прогноз следующего часа; опасные часы названы прямо).
@@ -1137,10 +1137,10 @@ function dbDumpFmt (_ns, _key, _value)
         return _head + ' -- ролей ' + _roles.length + ': ' + (_roles.join (', ') || '--') +
             ' | записано ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
     }
-    if (_ns === 'tempRooms')
-        return _head + ' -- личный temp-канал' + (_value.owner ? ' владельца ' + _value.owner : '') +
+    if (_ns === 'personalRooms')
+        return _head + ' -- личная комната' + (_value.owner ? ' владельца ' + _value.owner : '') +
             ' | создан ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
-    if (_ns === 'tempLobbies')
+    if (_ns === 'lobbies')
         return _head + ' -- канал-лобби' + (_value.by ? ' (создал ' + _value.by + ')' : '') +
             ' | создан ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
     if (_ns === 'banHistory')
@@ -1280,7 +1280,7 @@ function dbDumpCli ()
         }
         console.log ('[dump] записей ' + _rows.length + ': открытых ' + _plain + ', зашифрованных ' + _enc +
             ', нечитаемых ' + _bad + (_only ? ' | по фильтру: ' + _shown + ' из ' + _rows.length : ''));
-        const _order = ['memberRoles', 'banHistory', 'tempRooms', 'tempLobbies', 'membersBanTimeout', 'musicState', 'channelsBusy'];
+        const _order = ['memberRoles', 'banHistory', 'personalRooms', 'lobbies', 'membersBanTimeout', 'musicState', 'channelsBusy'];
         const _nsKeys = [..._byNs.keys ()].sort ((a, b) =>
         {
             const _ia = _order.indexOf (a), _ib = _order.indexOf (b);
@@ -1934,7 +1934,7 @@ const STARTUP_DM_TEXT =
     'Если в канале никого, музыка встаёт на паузу и продолжается, когда кто-то зашёл: бот помнит и трек, и место в нём -- перезапуск и обрыв связи их не сбрасывают.\n' +
     '\n' +
     '🔑 **Свой голосовой канал**\n' +
-    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет мут и глухоту, а управление ролями и перенос участников -- если человеку выдана роль для управления (role_for_manage) или это ограничение выключено настройкой сервера (role_for_manage_toggle); «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца по тому же правилу.\n' +
+    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет мут и глухоту, а управление ролями и перенос участников -- если человеку выдана роль для управления (role_for_manage) или это ограничение выключено настройкой сервера (role_for_manage_toggle); «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личная комната сразу даёт тебе права владельца по тому же правилу.\n' +
     '\n' +
     '🛡️ **Что бот делает сам**\n' +
     '• мут и глухота действуют только в том канале, где выданы: в других говорить можно, а вернёшься -- ограничение на месте\n' +
@@ -3065,8 +3065,8 @@ for (let _server in SERVERS)
     $db[_server]['dnsbook']           = dbMake (_server, 'dnsbook');   // своя книга имён и адресов (DNS -- только справочная)
     $db[_server]['memberRoles']       = dbMake (_server, 'memberRoles');
     $db[_server]['banHistory']        = dbMake (_server, 'banHistory');
-    $db[_server]['tempRooms']         = dbMake (_server, 'tempRooms');   // v2.226: личные temp-каналы, которые создал бот
-    $db[_server]['tempLobbies']       = dbMake (_server, 'tempLobbies'); // v2.232: каналы-лобби для личных комнат
+    $db[_server]['personalRooms']     = dbMake (_server, 'personalRooms'); // личные комнаты, которые создал бот
+    $db[_server]['lobbies']           = dbMake (_server, 'lobbies');       // каналы-лобби для личных комнат
 }
 
 async function dbFixAuthorsCli ()
@@ -3412,6 +3412,47 @@ async function db (server, namespace, id, value = undefined, item = undefined)
                     obj[item] = value;
                     return await $db[server][namespace].set (id, obj);
                 }
+        }
+}
+
+// Прежние имена списков (tempRooms, tempLobbies) заменены на personalRooms и lobbies.
+// Один раз переносим записи из старых списков в новые, чтобы созданные лобби и комнаты не потерялись.
+async function dbRoomsLegacyMove ()
+{
+    for (const _srv of dbServerListOn ())
+        for (const [_oldNs, _newNs, _word] of [['tempRooms', 'personalRooms', 'личных комнат'], ['tempLobbies', 'lobbies', 'лобби']])
+        {
+            let _kvOld = null, _rows = [];
+            try
+            {
+                _kvOld = dbMake (_srv, _oldNs);
+                for await (const [key, value] of _kvOld.iterator ()) _rows.push ([String (key), value]);
+            }
+            catch (e)
+            {
+                console.error ('[' + (d()) + '] [db] ' + _srv + ': не смог прочитать старый список ' + _oldNs + ': ' + oneLine ((e && e.message) || e));
+                _rows = [];
+            }
+            try
+            {
+                if (_rows.length)
+                {
+                    let _moved = 0;
+                    for (const [key, value] of _rows)
+                    {
+                        const _cur = await db (_srv, _newNs, key).catch (() => null);
+                        if (_cur === null || _cur === undefined) { await db (_srv, _newNs, key, value); _moved++; }
+                        await _kvOld.delete (key).catch (() => {});
+                    }
+                    console.log ('[' + (d()) + '] [db] ' + _srv + ': перенёс ' + _word + ': ' + _moved +
+                        ' (старый список ' + _oldNs + ' -> ' + _newNs + ')');
+                }
+            }
+            catch (e)
+            {
+                console.error ('[' + (d()) + '] [db] ' + _srv + ': не смог перенести ' + _oldNs + ' -> ' + _newNs + ': ' + oneLine ((e && e.message) || e));
+            }
+            try { if (_kvOld && typeof _kvOld.disconnect === 'function') await _kvOld.disconnect (); } catch (e) { }
         }
 }
 
@@ -4304,7 +4345,7 @@ function ownerCatchUpPatch (server, channel, uid, member)
     return Object.keys (patch).length ? patch : null;
 }
 
-// v2.222: "догон" прав владельца по всем голосовым каналам сервера (и обычным, и личным temp).
+// v2.222: "догон" прав владельца по всем голосовым каналам сервера (и обычным, и личным комнатам).
 // member -- только этот участник (смена роли, вход в канал), channel -- только этот канал (вход в канал).
 // Если роли для управления нет или ограничение выключено, участников не запрашиваю: набор прав
 // тогда известен без ролей.
@@ -4447,7 +4488,7 @@ function roleForManageExtra (server, member)
 
 // v2.220: у частичного участника (есть только id) ролей в кэше нет -- по пустому кэшу судить
 // о роли role_for_manage нельзя. Запрашиваю участника у Discord, чтобы роль не потерялась
-// ни при выдаче прав владельца, ни при личном temp-канале, ни при проверке ключа.
+// ни при выдаче прав владельца, ни при личной комнате, ни при проверке ключа.
 async function memberWithRoles (server, guild, member)
 {
     if (roleForManageAll (server)) return member;
@@ -4814,7 +4855,7 @@ client.on
             )
             .catch (console.error);
             // v2.222: у человека появилась или пропала роль role_for_manage -- догоняю доп. права
-            // в его каналах (в том числе в старом личном temp-канале).
+            // в его каналах (в том числе в его личной комнате).
             const role = SERVERS[server].role_for_manage || '';
             if (!roleForManageAll (server) && role &&
                 oldMember.roles.cache.has (role) !== newMember.roles.cache.has (role))
@@ -5534,20 +5575,20 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
             newState.channelId !== oldState.channelId)
             await catchUpOwnerRights (server, newState.member, newState.channel).catch (console.error);
         // v2.229: сперва убираем опустевшие свои комнаты, потом создаём комнату для лобби.
-        // v2.232: лобби берутся из базы (tempLobbies), а не из конфига; лобби бывает сколько угодно.
+        // v2.232: лобби берутся из базы (lobbies), а не из конфига; лобби бывает сколько угодно.
         if (oldState.channelId)
         {
             const _oldGuild = client.guilds.cache.get (server);
-            const _oldIsLobby = await tempIsLobby (server, oldState.channelId).catch (() => false);
+            const _oldIsLobby = await isLobby (server, oldState.channelId).catch (() => false);
             const _oldOnLobbyLevel = !!(oldState.channel &&
-                (await tempLobbyLevels (server, _oldGuild)).levels.has (oldState.channel.parentId || null));
+                (await lobbyLevels (server, _oldGuild)).levels.has (oldState.channel.parentId || null));
             if (_oldIsLobby || _oldOnLobbyLevel)
-                await tempSweep (server).catch (console.error);
+                await personalRoomSweep (server).catch (console.error);
         }
         // v2.230: комнату получает только тот, кто именно вошёл в лобби (а не сменил там мут/деф).
         if (newState.channelId && newState.channelId !== oldState.channelId &&
-            await tempIsLobby (server, newState.channelId).catch (() => false))
-            await tempCreateFor (server, newState.member, newState.channelId).catch (console.error);
+            await isLobby (server, newState.channelId).catch (() => false))
+            await personalRoomCreate (server, newState.member, newState.channelId).catch (console.error);
         if (newState.channel === null && newState.channelId)
         {
             if (newState.serverMute)
@@ -5627,11 +5668,11 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
                             {
                                 if (await moveToVoice (newState, channel_common, 'Запрещённый канал (deaf)'))
                                 {
-                                    if (await tempIsLobby (server, channel_common))
+                                    if (await isLobby (server, channel_common))
                                         setTimeout
                                         (
-                                            () => tempCreateFor (server, newState.member, channel_common)
-                                                .catch (e => console.error ('[temp] ' + e.message)),
+                                            () => personalRoomCreate (server, newState.member, channel_common)
+                                                .catch (e => console.error ('[room] ' + e.message)),
                                             1500
                                         );
                                 }
@@ -6948,50 +6989,34 @@ async function sweepNicks (server)
     }
 }
 
-// v2.232: лобби больше не задаются id в конфиге. Команда /lobby создаёт голосовой канал-лобби
-// (в корне или в указанной категории), бот запоминает его id в базе (tempLobbies).
-// Любой лобби-канал обслуживает только свой уровень -- категорию (или корень), где он сейчас стоит.
-// Своя temp-комната удаляется, только если на её уровне есть хотя бы один лобби-канал;
-// кто именно из лобби её создал -- не важно.
-var $tempLobbyLegacy = {};
-async function tempLobbyRecords (server)
+// Личные комнаты и лобби.
+// Команда /lobby создаёт голосовой канал-лобби (в корне или в указанной категории), бот запоминает
+// его id в базе (lobbies). Любой лобби-канал обслуживает только свой уровень -- категорию (или корень),
+// где он сейчас стоит. Своя личная комната удаляется, только если на её уровне есть хотя бы один
+// лобби-канал; кто именно из лобби её создал -- не важно. Комната удаляется не по времени,
+// а когда в ней никого нет.
+async function lobbyRecords (server)
 {
     const map = new Map ();
-    const kv = $db[server] && $db[server]['tempLobbies'];
+    const kv = $db[server] && $db[server]['lobbies'];
     if (!kv || typeof kv.iterator !== 'function') return map;
     try
     {
         for await (const [key, value] of kv.iterator ()) map.set (String (key), value);
     }
-    catch (e) { console.error ('[temp] не смог прочитать список лобби: ' + e.message); }
+    catch (e) { console.error ('[lobby] не смог прочитать список лобби: ' + e.message); }
     return map;
 }
-// Если в старом конфиге ещё остался temp_lobby, один раз переносим его в базу.
-async function tempLobbyImportLegacy (server)
-{
-    if ($tempLobbyLegacy[server]) return;
-    $tempLobbyLegacy[server] = true;
-    const legacy = String ((SERVERS[server] || {}).temp_lobby || '').trim ();
-    if (!/^\d{17,20}$/.test (legacy)) return;
-    const old = await db (server, 'tempLobbies', legacy).catch (() => null);
-    if (!old)
-    {
-        await db (server, 'tempLobbies', legacy, { at: Date.now (), by: 'config' }).catch (() => {});
-        console.log ('[' + (d()) + '] [temp] лобби ' + legacy + ' перенесено из старого ключа temp_lobby в базу (ключ больше не нужен)');
-    }
-}
-async function tempIsLobby (server, channelId)
+async function isLobby (server, channelId)
 {
     if (!channelId) return false;
-    await tempLobbyImportLegacy (server);
-    const rec = await db (server, 'tempLobbies', String (channelId)).catch (() => null);
+    const rec = await db (server, 'lobbies', String (channelId)).catch (() => null);
     return !!rec;
 }
 // Видимые лобби по уровням: parentId (или null -- корень) -> список id лобби.
-async function tempLobbyLevels (server, guild)
+async function lobbyLevels (server, guild)
 {
-    await tempLobbyImportLegacy (server);
-    const lobbies = await tempLobbyRecords (server);
+    const lobbies = await lobbyRecords (server);
     const levels = new Map ();
     for (const [id] of lobbies)
     {
@@ -7004,9 +7029,9 @@ async function tempLobbyLevels (server, guild)
     return { lobbies, levels };
 }
 
-// v2.224: личный temp-канал -- только тот, где у человека ЛИЧНО ManageChannels (он владелец).
-// С v2.230 используется в tempLobbyCheck: не создавать новую комнату тому, у кого своя уже есть.
-function tempOwnerChannel (guild, catId, uid)
+// Личная комната -- только та, где у человека ЛИЧНО ManageChannels (он владелец).
+// Используется в personalRoomLobbyCheck: не создавать новую комнату тому, у кого своя уже есть.
+function personalRoomOf (guild, catId, uid)
 {
     if (!guild || !guild.channels || !guild.channels.cache || !uid) return null;
     const want = catId || null;
@@ -7020,36 +7045,36 @@ function tempOwnerChannel (guild, catId, uid)
     ) || null;
 }
 
-// v2.224: один человек -- одна одновременная попытка создать/найти комнату. Иначе вход в лобби,
-// деф и проверка лобби могли запустить tempCreateFor вдвоём и создать две комнаты.
-var $tempCreateBusy = {};
-async function tempCreateFor (server, member, lobbyId)
+// Один человек -- одна одновременная попытка создать комнату. Иначе вход в лобби,
+// деф и проверка лобби могли запустить personalRoomCreate вдвоём и создать две комнаты.
+var $personalRoomBusy = {};
+async function personalRoomCreate (server, member, lobbyId)
 {
     const guild = client.guilds.cache.get (server);
     if (!guild) return;
     const lockKey = server + ':' + (member && member.id);
-    if ($tempCreateBusy[lockKey]) return $tempCreateBusy[lockKey];
-    const job = tempCreateForNow (server, guild, member, lobbyId || (member && member.voice && member.voice.channelId))
-        .finally (() => { delete $tempCreateBusy[lockKey]; });
-    $tempCreateBusy[lockKey] = job;
+    if ($personalRoomBusy[lockKey]) return $personalRoomBusy[lockKey];
+    const job = personalRoomCreateNow (server, guild, member, lobbyId || (member && member.voice && member.voice.channelId))
+        .finally (() => { delete $personalRoomBusy[lockKey]; });
+    $personalRoomBusy[lockKey] = job;
     return job;
 }
-async function tempCreateForNow (server, guild, member, lobbyId)
+async function personalRoomCreateNow (server, guild, member, lobbyId)
 {
     member = await memberWithRoles (server, guild, member);
-    // v2.230: комната создаётся только тому, кто сейчас в лобби, и всегда новая.
+    // комната создаётся только тому, кто сейчас в лобби, и всегда новая.
     if (!member || !member.voice || !lobbyId || member.voice.channelId !== lobbyId) return;
-    if (!await tempIsLobby (server, lobbyId)) return;
+    if (!await isLobby (server, lobbyId)) return;
     const lobbyCh = guild.channels.cache.get (String (lobbyId));
     if (!lobbyCh) return;
     const parentId = lobbyCh.parentId || null;
-    await tempSweep (server);
+    await personalRoomSweep (server);
     let name = '@' + (member.nickname || member.user.username);
-    const tempBundle = ownerBundleOf (server, member);
-    const tempAllow =
+    const roomBundle = ownerBundleOf (server, member);
+    const roomAllow =
     [
         PermissionsBitField.Flags.ManageChannels,
-        ...Object.keys (tempBundle).map (key => PermissionsBitField.Flags[key]),
+        ...Object.keys (roomBundle).map (key => PermissionsBitField.Flags[key]),
         PermissionsBitField.Flags.Stream,
     ];
     let created = await guild.channels.create
@@ -7062,64 +7087,64 @@ async function tempCreateForNow (server, guild, member, lobbyId)
             [
                 {
                     id: member.id,
-                    allow: tempAllow,
+                    allow: roomAllow,
                 },
             ],
         }
     )
-    .catch (e => { console.error ('[temp] ошибка создания: ' + e.message); return null; });
+    .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
     if (!created) return;
-    console.log ('[' + (d()) + '] [temp] создал ' + created.name + ' для ' + member.user.username);
-    // v2.226: запоминаю свою комнату в базе -- уборка трогает только такие каналы
+    console.log ('[' + (d()) + '] [room] создал ' + created.name + ' для ' + member.user.username);
+    // запоминаю свою комнату в базе -- уборка трогает только такие каналы
     try
     {
-        await db (server, 'tempRooms', created.id, { at: Date.now (), owner: String (member.id) });
+        await db (server, 'personalRooms', created.id, { at: Date.now (), owner: String (member.id) });
     }
-    catch (e) { console.error ('[temp] не смог запомнить комнату ' + created.id + ': ' + e.message); }
+    catch (e) { console.error ('[room] не смог запомнить комнату ' + created.id + ': ' + e.message); }
     if (member.voice.channelId === lobbyId)
         await member.voice.setChannel (created.id)
-            .catch (e => console.error ('[temp] ошибка перевода: ' + e.message));
-    const tempTag = tagOf (server);
-    if (tempTag && tagEnabled (server) && !isStaff (server, member))
+            .catch (e => console.error ('[room] ошибка перевода: ' + e.message));
+    const roomTag = tagOf (server);
+    if (roomTag && tagEnabled (server) && !isStaff (server, member))
     {
         let nick = member.nickname || member.user.username;
         if (!nickHasTag (server, nick))
             await setNickLogged (member, nickWithTag (server, nickWithoutTag (server, nick)), server)
-                .then (() => console.log ('[' + (d()) + '] [nick] выдал ключ ' + tempTag + ' (temp) ' + member.user.username))
-                .catch (e => console.error ('[temp] ошибка смены ника: ' + e.message));
+                .then (() => console.log ('[' + (d()) + '] [nick] выдал ключ ' + roomTag + ' (комната) ' + member.user.username))
+                .catch (e => console.error ('[room] ошибка смены ника: ' + e.message));
     }
-    await tempSweep (server);
+    await personalRoomSweep (server);
 }
 
-// v2.226: уборка удаляет ТОЛЬКО свои комнаты -- те, что бот создал через лобби и запомнил
-// в базе (tempRooms). Пустой голосовой канал, созданный человеком, не трогается.
-// v2.232: комната под управлением лобби-логики, только если на её уровне (категория или корень)
+// Уборка удаляет ТОЛЬКО личные комнаты -- те, что бот создал через лобби и запомнил
+// в базе (personalRooms). Пустой голосовой канал, созданный человеком, не трогается.
+// Комната под управлением лобби-логики, только если на её уровне (категория или корень)
 // есть хотя бы один лобби-канал. Кто именно из лобби её создал -- не важно. Уровень без лобби
 // комнату не трогает (перенесли туда -- запись хранится; вернут к лобби -- удалится после опустения).
-async function tempSweep (server)
+async function personalRoomSweep (server)
 {
     const guild = client.guilds.cache.get (server);
     if (!guild) return;
-    const { lobbies, levels } = await tempLobbyLevels (server, guild);
+    const { lobbies, levels } = await lobbyLevels (server, guild);
     // Записи о лобби, которых уже нет на сервере (удалены вручную), убираем из базы.
     for (const [id] of lobbies)
         if (!guild.channels.cache.get (id))
-            await db (server, 'tempLobbies', id, null).catch (() => {});
-    const kv = $db[server] && $db[server]['tempRooms'];
+            await db (server, 'lobbies', id, null).catch (() => {});
+    const kv = $db[server] && $db[server]['personalRooms'];
     if (!kv || typeof kv.iterator !== 'function') return;
     let rows = [];
     try
     {
         for await (const [key, value] of kv.iterator ()) rows.push ([String (key), value]);
     }
-    catch (e) { console.error ('[temp] уборка: не смог прочитать список своих комнат: ' + e.message); return; }
+    catch (e) { console.error ('[room] уборка: не смог прочитать список своих комнат: ' + e.message); return; }
     for (let [id] of rows)
     {
         const ch = guild.channels.cache.get (id);
         // Записи без комнаты (удалена вручную) и записи самих лобби убираются: иначе копились бы в базе вечно.
         if (!ch || ch.type !== ChannelType.GuildVoice || lobbies.has (id))
         {
-            await db (server, 'tempRooms', id, null).catch (() => {});
+            await db (server, 'personalRooms', id, null).catch (() => {});
             continue;
         }
         // Нет лобби на этом уровне -- комната не под лобби-логикой: не удаляем, запись оставляем.
@@ -7131,21 +7156,21 @@ async function tempSweep (server)
         await ch.delete ('PANDAMIA: pustoy lichny kanal')
             .then (async () =>
             {
-                // v2.229: сразу убираем из кэша, не ждя события удаления от Discord: иначе
-                // tempCreateFor ещё увидит старую комнату и не создаст новую.
+                // сразу убираем из кэша, не ждя события удаления от Discord: иначе
+                // personalRoomCreate ещё увидит старую комнату и не создаст новую.
                 if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
-                console.log ('[' + (d()) + '] [temp] удалил пустой ' + ch.name);
-                await db (server, 'tempRooms', id, null).catch (() => {});
+                console.log ('[' + (d()) + '] [room] удалил пустой ' + ch.name);
+                await db (server, 'personalRooms', id, null).catch (() => {});
             })
-            .catch (e => console.error ('[temp] ошибка удаления: ' + e.message));
+            .catch (e => console.error ('[room] ошибка удаления: ' + e.message));
     }
 }
 
-async function tempLobbyCheck (server)
+async function personalRoomLobbyCheck (server)
 {
     const guild = client.guilds.cache.get (server);
     if (!guild) return;
-    const { levels } = await tempLobbyLevels (server, guild);
+    const { levels } = await lobbyLevels (server, guild);
     for (const [catId, lobbyIds] of levels)
     {
         for (const lobbyId of lobbyIds)
@@ -7155,10 +7180,10 @@ async function tempLobbyCheck (server)
                 if (vs.channelId !== lobbyId) continue;
                 let member = vs.member || await guild.members.fetch (vs.id).catch (() => null);
                 if (!member || !member.user || member.user.bot) continue;
-                // v2.230: это только подстраховка (человек в лобби, а комнаты у него ещё нет). Если своя
+                // это только подстраховка (человек в лобби, а комнаты у него ещё нет). Если своя
                 // комната на этом уровне уже есть, новую не плодим -- иначе проверка каждые 45 с создавала бы её снова.
-                if (tempOwnerChannel (guild, catId, member.id)) continue;
-                await tempCreateFor (server, member, lobbyId).catch (e => console.error ('[temp] ошибка лобби: ' + e.message));
+                if (personalRoomOf (guild, catId, member.id)) continue;
+                await personalRoomCreate (server, member, lobbyId).catch (e => console.error ('[room] ошибка лобби: ' + e.message));
             }
         }
     }
@@ -7424,9 +7449,8 @@ const CONFIG_ORDER = {
     ],
 };
 const CONFIG_EXEMPT = new Set (['MUSIC.proxy']);
-// v2.232: temp_lobby и temp_category -- старые ключи (лобби теперь создаётся командой /lobby);
-// не ругаемся, если они ещё остались в config.json -- просто не используем.
-const isConfigExempt = path => CONFIG_EXEMPT.has (path) || /(^|\.)(allow|temp_lobby|temp_category)$/.test (path);
+// Лобби и категории для личных комнат задаются не в конфиге, а командой /lobby.
+const isConfigExempt = path => CONFIG_EXEMPT.has (path) || /(^|\.)allow$/.test (path);
 
 function configLayout (file)
 {
@@ -7666,7 +7690,7 @@ async function checkConfigChannels (server)
     // deaf_exempt (каналы, где деф не переношу) -- ПРОСТО опция, и проверить её тут нечего: имя сверяется
     // в момент события по id ИЛИ по имени канала, а без такого канала она просто никого не освобождает --
     // это не поломка, и тревожить владельца незачем (по живой просьбе 02.10: канала нет -- и ладно).
-    // Про ключи выше (log_channel, pipe_channel_*, channel_common, temp_lobby) и роли ниже молчу по-прежнему:
+    // Про ключи выше (log_channel, pipe_channel_*, channel_common) и роли ниже молчу по-прежнему:
     // там пропажа ломает работу, поэтому о ней надо сказать.
     for (let key of ['role_admin', 'role_moder', 'role_dj', 'role_for_manage',
                      'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat'])
@@ -7879,7 +7903,7 @@ client.on
             await sweepExpiredBans (server);
             await sweepSavedRoles (server);
             await sweepBanHistory (server);
-            await tempSweep (server);
+            await personalRoomSweep (server);
             // v2.222: после запуска догоняю доп. права владельцев: role_for_manage или
             // role_for_manage_toggle могли поменяться, пока бот был выключен.
             await catchUpOwnerRights (server);
@@ -7900,8 +7924,8 @@ client.on
                             () => sweepSavedRoles (server),
                             () => sweepBanHistory (server),
                             () => sweepNicks (server),
-                            () => tempSweep (server),
-                            () => tempLobbyCheck (server),
+                            () => personalRoomSweep (server),
+                            () => personalRoomLobbyCheck (server),
                             () => ownerCatchUpTick (server),
                         ];
                         for (let step of steps)
@@ -10424,16 +10448,15 @@ async function runSelfTest ()
                         const other = chan ('u1', perm ('ManageChannels'));
                         other.id = 'o2'; other.parentId = 'cat2'; other.type = ChannelType.GuildVoice;
                         const fakeG = { channels: { cache: new Map ([['f1', foreign], ['o1', own], ['o2', other]]) } };
-                        selfCheck ('temp: чужая комната с ограничением -- не своя',
-                            tempOwnerChannel ({ channels: { cache: new Map ([['f1', foreign]]) } }, 'cat1', 'u1') === null);
-                        selfCheck ('temp: своя комната ищется по личному ManageChannels в своей категории',
-                            tempOwnerChannel (fakeG, 'cat1', 'u1') === own);
+                        selfCheck ('комната: чужая комната с ограничением -- не своя',
+                            personalRoomOf ({ channels: { cache: new Map ([['f1', foreign]]) } }, 'cat1', 'u1') === null);
+                        selfCheck ('комната: своя комната ищется по личному ManageChannels в своей категории',
+                            personalRoomOf (fakeG, 'cat1', 'u1') === own);
                     }
                     {
-                        // v2.226: уборка удаляет только комнаты, созданные ботом (tempRooms);
+                        // v2.226: уборка удаляет только комнаты, созданные ботом (personalRooms);
                         // чужой пустой войс в категории и своя занятая комната не трогаются.
                         const prevCfg = SERVERS[SRV];
-                        SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_lobby: '', temp_category: '' });
                         const prevDb = $db[SRV];
                         const rowsMap = new Map ([['own1', { at: 1, owner: 'u1' }], ['gone1', { at: 1, owner: 'u2' }],
                             ['own2', { at: 1, owner: 'u3' }]]);
@@ -10444,7 +10467,7 @@ async function runSelfTest ()
                             delete: async id => { map.delete (id); },
                             set: async (id, v) => { map.set (id, v); },
                         });
-                        $db[SRV] = { tempRooms: mkKv (rowsMap), tempLobbies: mkKv (lobbiesMap) };
+                        $db[SRV] = { personalRooms: mkKv (rowsMap), lobbies: mkKv (lobbiesMap) };
                         const mkCh = (id, name) =>
                         {
                             const ch = { id, parentId: 'cat1', type: ChannelType.GuildVoice, name, deleted: 0,
@@ -10463,50 +10486,50 @@ async function runSelfTest ()
                         client.guilds.cache.set (SRV, fakeGuild);
                         try
                         {
-                            await tempSweep (SRV);
-                            selfCheck ('temp: уборка удаляет свою пустую комнату',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: уборка удаляет свою пустую комнату',
                                 own1.deleted === 1 && !rowsMap.has ('own1') &&
                                 !fakeGuild.channels.cache.has ('own1'), [...rowsMap.keys ()]);
-                            selfCheck ('temp: уборка не трогает чужой пустой канал в категории', foreign1.deleted === 0);
-                            selfCheck ('temp: уборка не трогает свою комнату, где сидят',
+                            selfCheck ('комната: уборка не трогает чужой пустой канал в категории', foreign1.deleted === 0);
+                            selfCheck ('комната: уборка не трогает свою комнату, где сидят',
                                 busyOwn.deleted === 0 && rowsMap.has ('own2'));
-                            selfCheck ('temp: запись об уже удалённой комнате убирается', !rowsMap.has ('gone1'));
+                            selfCheck ('комната: запись об уже удалённой комнате убирается', !rowsMap.has ('gone1'));
                             // ошибка удаления -- запись остаётся, следующая уборка попробует снова
                             const badOwn = mkCh ('own4', '@сбой');
                             badOwn.delete = async () => { throw new Error ('нет прав'); };
                             rowsMap.set ('own4', { at: 1, owner: 'u5' });
                             client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobby1], ['own4', badOwn]]) },
                                 voiceStates: { cache: new Map () } });
-                            await tempSweep (SRV);
-                            selfCheck ('temp: ошибка удаления -- запись остаётся', rowsMap.has ('own4'));
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: ошибка удаления -- запись остаётся', rowsMap.has ('own4'));
                             rowsMap.delete ('own4');
                             // v2.232: без лобби на уровне канал не удаляется, запись остаётся
                             const own3 = mkCh ('own3', '@без лобби'); own3.parentId = 'cat2';
                             rowsMap.set ('own3', { at: 1, owner: 'u4' });
                             client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobby1], ['own3', own3]]) },
                                 voiceStates: { cache: new Map () } });
-                            await tempSweep (SRV);
-                            selfCheck ('temp: без лобби на уровне канал не удаляется, запись остаётся',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: без лобби на уровне канал не удаляется, запись остаётся',
                                 own3.deleted === 0 && rowsMap.has ('own3'));
                             // появилось второе лобби в этой категории -- удаляет комнату на своём уровне
                             const lobby2 = mkCh ('lob2', 'Лобби 2'); lobby2.parentId = 'cat2';
                             lobbiesMap.set ('lob2', { at: 2, by: 'u0' });
                             client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobby1], ['lob2', lobby2], ['own3', own3]]) },
                                 voiceStates: { cache: new Map () } });
-                            await tempSweep (SRV);
-                            selfCheck ('temp: любое лобби уровня удаляет пустую комнату на этом уровне',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: любое лобби уровня удаляет пустую комнату на этом уровне',
                                 own3.deleted === 1 && !rowsMap.has ('own3'));
                             // перенесли комнату из категории лобби в категорию без лобби -- цела; вернули -- удалилась
                             const moved = mkCh ('m1', '@перенесённая'); moved.parentId = 'catOther';
                             rowsMap.set ('m1', { at: 1, owner: 'u1' });
                             client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobby1], ['m1', moved]]) },
                                 voiceStates: { cache: new Map () } });
-                            await tempSweep (SRV);
-                            selfCheck ('temp: комната вне уровня лобби не удаляется, запись остаётся',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: комната вне уровня лобби не удаляется, запись остаётся',
                                 moved.deleted === 0 && rowsMap.has ('m1'));
                             moved.parentId = 'cat1';
-                            await tempSweep (SRV);
-                            selfCheck ('temp: вернули комнату на уровень лобби -- пустая удаляется',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: вернули комнату на уровень лобби -- пустая удаляется',
                                 moved.deleted === 1 && !rowsMap.has ('m1'));
                             // корень: лобби без категории и комната без категории; лобби может быть не одно
                             const lobbyRoot = mkCh ('lobR', 'Лобби-корень'); lobbyRoot.parentId = null;
@@ -10516,18 +10539,11 @@ async function runSelfTest ()
                             rowsMap.set ('rootR', { at: 1, owner: 'u1' });
                             client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobby1], ['lobR', lobbyRoot], ['rootR', rootRoom]]) },
                                 voiceStates: { cache: new Map () } });
-                            await tempSweep (SRV);
-                            selfCheck ('temp: лобби в корне удаляет пустую комнату в корне',
+                            await personalRoomSweep (SRV);
+                            selfCheck ('комната: лобби в корне удаляет пустую комнату в корне',
                                 rootRoom.deleted === 1 && !rowsMap.has ('rootR'));
-                            selfCheck ('temp: запись удалённого вручную лобби убирается из базы',
+                            selfCheck ('комната: запись удалённого вручную лобби убирается из базы',
                                 !lobbiesMap.has ('lobGone') && lobbiesMap.has ('lob1') && lobbiesMap.has ('lobR'));
-                            // старая настройка temp_lobby один раз переносится в базу как лобби
-                            delete $tempLobbyLegacy[SRV];
-                            SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_lobby: '123456789012345678', temp_category: '' });
-                            await tempLobbyImportLegacy (SRV);
-                            selfCheck ('temp: старый temp_lobby из конфига переносится в базу как лобби',
-                                lobbiesMap.has ('123456789012345678') && lobbiesMap.get ('123456789012345678').by === 'config');
-                            SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_lobby: '', temp_category: '' });
                         }
                         finally
                         {
@@ -23830,13 +23846,13 @@ client.on ('interactionCreate', async (interaction) =>
         }
         catch (e)
         {
-            console.error ('[temp] /lobby: ошибка создания: ' + e.message);
+            console.error ('[lobby] /lobby: ошибка создания: ' + e.message);
             return interaction.editReply ('⚠️ Не смог создать лобби: `' + oneLine (e.message, 150) + '`');
         }
-        await db (server, 'tempLobbies', ch.id, { at: Date.now (), by: String (interaction.user.id) })
-            .catch (e => console.error ('[temp] /lobby: не смог запомнить лобби ' + ch.id + ': ' + e.message));
+        await db (server, 'lobbies', ch.id, { at: Date.now (), by: String (interaction.user.id) })
+            .catch (e => console.error ('[lobby] /lobby: не смог запомнить лобби ' + ch.id + ': ' + e.message));
         const who = interaction.member ? uuu (interaction.member) : interaction.user.username;
-        console.log ('[' + (d()) + '] [temp] (кто: ' + who + ') /lobby: создал лобби ' + ch.name + ' (' + ch.id + ') ' +
+        console.log ('[' + (d()) + '] [lobby] (кто: ' + who + ') /lobby: создал лобби ' + ch.name + ' (' + ch.id + ') ' +
             (cat ? 'в категории «' + cat.name + '»' : 'в корне'));
         return interaction.editReply ('✅ Лобби создано: <#' + ch.id + '> ' + (cat ? 'в категории «' + cat.name + '»' : 'в корне') + '.\n' +
             'Заход в него создаёт человеку личную комнату на этом уровне. Категорию лобби можно сменить переносом канала -- комнаты будут создаваться там же, где лобби. Ещё одно лобби -- ещё раз `/lobby`.');
@@ -24203,11 +24219,9 @@ client.on ('interactionCreate', async (interaction) =>
     }
 });
 
-// v2.232: старые лобби из config.json (temp_lobby) один раз переносятся в базу.
+// Один раз перенести старые списки комнат и лобби в новые имена.
 if (BOT_RUN)
-    for (const _srvLobby in SERVERS)
-        if (SERVERS[_srvLobby] && SERVERS[_srvLobby].allow)
-            tempLobbyImportLegacy (_srvLobby).catch (() => {});
+    dbRoomsLegacyMove ().catch (e => console.error ('[' + (d()) + '] [db] перенос списков: ' + oneLine ((e && e.message) || e)));
 
 client.once ('clientReady', () => registerMusicCommands ());
 
