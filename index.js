@@ -3415,47 +3415,6 @@ async function db (server, namespace, id, value = undefined, item = undefined)
         }
 }
 
-// Прежние имена списков (tempRooms, tempLobbies) заменены на personalRooms и lobbies.
-// Один раз переносим записи из старых списков в новые, чтобы созданные лобби и комнаты не потерялись.
-async function dbRoomsLegacyMove ()
-{
-    for (const _srv of dbServerListOn ())
-        for (const [_oldNs, _newNs, _word] of [['tempRooms', 'personalRooms', 'личных комнат'], ['tempLobbies', 'lobbies', 'лобби']])
-        {
-            let _kvOld = null, _rows = [];
-            try
-            {
-                _kvOld = dbMake (_srv, _oldNs);
-                for await (const [key, value] of _kvOld.iterator ()) _rows.push ([String (key), value]);
-            }
-            catch (e)
-            {
-                console.error ('[' + (d()) + '] [db] ' + _srv + ': не смог прочитать старый список ' + _oldNs + ': ' + oneLine ((e && e.message) || e));
-                _rows = [];
-            }
-            try
-            {
-                if (_rows.length)
-                {
-                    let _moved = 0;
-                    for (const [key, value] of _rows)
-                    {
-                        const _cur = await db (_srv, _newNs, key).catch (() => null);
-                        if (_cur === null || _cur === undefined) { await db (_srv, _newNs, key, value); _moved++; }
-                        await _kvOld.delete (key).catch (() => {});
-                    }
-                    console.log ('[' + (d()) + '] [db] ' + _srv + ': перенёс ' + _word + ': ' + _moved +
-                        ' (старый список ' + _oldNs + ' -> ' + _newNs + ')');
-                }
-            }
-            catch (e)
-            {
-                console.error ('[' + (d()) + '] [db] ' + _srv + ': не смог перенести ' + _oldNs + ' -> ' + _newNs + ': ' + oneLine ((e && e.message) || e));
-            }
-            try { if (_kvOld && typeof _kvOld.disconnect === 'function') await _kvOld.disconnect (); } catch (e) { }
-        }
-}
-
 process.on ('unhandledRejection', e =>
 {
     console.error ('[' + (d()) + '] [unhandledRejection] ' + String ((e && e.message) || e).slice (0, 300));
@@ -10573,6 +10532,37 @@ async function runSelfTest ()
                     const gFake = { id: 'gselftest', voiceStates: { cache: new Map ([['u1', vsFake]]) }, members: { cache: new Map () } };
                     await voiceRoomRightsEdit (gFake, vchOld, vchNew);
                     selfCheck ('деф: своя правка Connect в правах канала не снимает серверный деф', deafSet === false && vsFake.serverDeaf === false);
+                }
+                {
+                    // снятие дефа кнопкой: запрета в комнате нет -- права не трогаем; запрет есть -- снимаем одним действием,
+                    // без лишних правок (и никакая комната при снятии не создаётся -- создание только на входе в лобби).
+                    const rDeaf = VOICE_ROOM_RULES.find (x => x.kind === 'деф');
+                    const mkDeafRoom = deny =>
+                    {
+                        const edits = [];
+                        const room = { id: 'udeaf1', name: 'комната', guild: null,
+                            permissionOverwrites: {
+                                cache: new Map (deny ? [['u1', { type: 1, allow: new PermissionsBitField (),
+                                    deny: new PermissionsBitField ([PermissionsBitField.Flags.Connect]) }]] : []),
+                                edit: async (uid, patch) => { edits.push ([uid, patch]); },
+                            } };
+                        return { room, edits };
+                    };
+                    const mkState = () => ({ id: 'u1', serverDeaf: false, member: { id: 'u1', user: { bot: false } } });
+                    const off1 = mkDeafRoom (false);
+                    const ch1 = await voiceRoomSync ('кнопка', mkState (), rDeaf, false, off1.room, {});
+                    selfCheck ('деф: снятие кнопкой без запрета в комнате -- права не трогаем',
+                        ch1 === false && off1.edits.length === 0 && !voiceRoomDenyOf (off1.room, 'u1', PermissionsBitField.Flags.Connect));
+                    const off2 = mkDeafRoom (true);
+                    const ch2 = await voiceRoomSync ('кнопка', mkState (), rDeaf, false, off2.room, { owners: new Map () });
+                    selfCheck ('деф: снятие кнопкой снимает запрет Connect ровно одним действием',
+                        ch2 === true && off2.edits.length === 1 && off2.edits[0][0] === 'u1' && off2.edits[0][1].Connect === null);
+                    let made = 0;
+                    const mOwn = { id: 'u1', partial: false, roles: { cache: new Map ([['r1', {}]]) },
+                        voice: { channelId: 'ownRoom' }, user: { username: 'u1' } };
+                    await personalRoomCreateNow (SRV, { channels: { cache: new Map (),
+                        create: async () => { made++; return null; } } }, mOwn, 'lob1');
+                    selfCheck ('комната: человек уже в своей комнате -- по лобби новую не создаём', made === 0);
                 }
                 selfCheck ('владелец: любое из пяти личных прав -- владелец',
                     OWNER_RIGHTS.every (f => hasOwnerRights (new PermissionsBitField (f)) === true));
@@ -24218,10 +24208,6 @@ client.on ('interactionCreate', async (interaction) =>
             interaction.reply ({ content: '❌ Ошибка: ' + e.message.slice (0, 150), flags: MessageFlags.Ephemeral }).catch (() => {});
     }
 });
-
-// Один раз перенести старые списки комнат и лобби в новые имена.
-if (BOT_RUN)
-    dbRoomsLegacyMove ().catch (e => console.error ('[' + (d()) + '] [db] перенос списков: ' + oneLine ((e && e.message) || e)));
 
 client.once ('clientReady', () => registerMusicCommands ());
 
