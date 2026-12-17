@@ -7199,19 +7199,37 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
         ...Object.keys (roomBundle).map (key => PermissionsBitField.Flags[key]),
         PermissionsBitField.Flags.Stream,
     ];
+    // v2.238: права категории не теряем. Discord при создании канала с переданным списком
+    // permissionOverwrites НЕ копирует права категории -- переданный список становится всем списком.
+    // Поэтому беру права категории как есть (allow/deny/type не меняю) и в них только дополняю
+    // запись владельца нужными битами; его allow из категории и его deny тоже сохраняются.
+    const parentCh = parentId
+        ? (guild.channels.cache.get (String (parentId)) ||
+            await guild.channels.fetch (String (parentId)).catch (() => null))
+        : null;
+    const overwrites = [];
+    if (parentCh && parentCh.permissionOverwrites && parentCh.permissionOverwrites.cache)
+        for (const ow of parentCh.permissionOverwrites.cache.values ())
+            overwrites.push
+            (
+                {
+                    id: ow.id,
+                    type: ow.type,
+                    allow: ow.allow ? ow.allow.bitfield : 0n,
+                    deny: ow.deny ? ow.deny.bitfield : 0n,
+                }
+            );
+    const ownOw = overwrites.find (o => String (o.id) === String (member.id) && Number (o.type) === 1);
+    const allowBits = roomAllow.reduce ((m, f) => m | BigInt (f), 0n);
+    if (ownOw) ownOw.allow = BigInt (ownOw.allow) | allowBits;
+    else overwrites.push ({ id: member.id, type: 1, allow: allowBits });
     let created = await guild.channels.create
     (
         {
             name: name,
             type: ChannelType.GuildVoice,
             parent: parentId || undefined,
-            permissionOverwrites:
-            [
-                {
-                    id: member.id,
-                    allow: roomAllow,
-                },
-            ],
+            permissionOverwrites: overwrites,
         }
     )
     .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
