@@ -7032,7 +7032,7 @@ async function tempSweep (server)
     const guild = client.guilds.cache.get (server);
     const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
-    if (!guild || !catId) return;
+    if (!guild) return;
     const kv = $db[server] && $db[server]['tempRooms'];
     if (!kv || typeof kv.iterator !== 'function') return;
     let rows = [];
@@ -7044,12 +7044,13 @@ async function tempSweep (server)
     for (let [id, rec] of rows)
     {
         const ch = guild.channels.cache.get (id);
-        if (!ch)
+        // Записи без комнаты (удалена вручную) и записи, чья комната уже не в temp_category
+        // (категорию сменили или выключили), убираются: иначе они копились бы в базе вечно.
+        if (!ch || !catId || ch.parentId !== catId || ch.type !== ChannelType.GuildVoice || ch.id === lobbyId)
         {
             await db (server, 'tempRooms', id, null).catch (() => {});
             continue;
         }
-        if (ch.parentId !== catId || ch.type !== ChannelType.GuildVoice || ch.id === lobbyId) continue;
         let busy = false;
         for (let [, vs] of guild.voiceStates.cache)
             if (vs.channelId === ch.id) { busy = true; break; }
@@ -10384,6 +10385,24 @@ async function runSelfTest ()
                             selfCheck ('temp: уборка не трогает свою комнату, где сидят',
                                 busyOwn.deleted === 0 && rowsMap.has ('own2'));
                             selfCheck ('temp: запись об уже удалённой комнате убирается', !rowsMap.has ('gone1'));
+                            // ошибка удаления -- запись остаётся, следующая уборка попробует снова
+                            const badOwn = mkCh ('own4', '@сбой');
+                            badOwn.delete = async () => { throw new Error ('нет прав'); };
+                            rowsMap.set ('own4', { at: 1, owner: 'u5' });
+                            client.guilds.cache.set (SRV, { channels: { cache: new Map ([['own4', badOwn]]) },
+                                voiceStates: { cache: new Map () } });
+                            await tempSweep (SRV);
+                            selfCheck ('temp: ошибка удаления -- запись остаётся', rowsMap.has ('own4'));
+                            // категория выключена: пустая запись не копится, а комната не удаляется
+                            const own2 = mkCh ('own3', '@старый');
+                            rowsMap.set ('own3', { at: 1, owner: 'u4' });
+                            const fakeGuild2 = { channels: { cache: new Map ([['own3', own2]]) },
+                                voiceStates: { cache: new Map () } };
+                            client.guilds.cache.set (SRV, fakeGuild2);
+                            SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_category: '', temp_lobby: '' });
+                            await tempSweep (SRV);
+                            selfCheck ('temp: без temp_category запись убирается, канал не удаляется',
+                                own2.deleted === 0 && !rowsMap.has ('own3'));
                         }
                         finally
                         {
