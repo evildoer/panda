@@ -7207,8 +7207,6 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
         ? (guild.channels.cache.get (String (parentId)) ||
             await guild.channels.fetch (String (parentId)).catch (() => null))
         : null;
-    if (parentId && !parentCh)
-        console.error ('[room] категория ' + parentId + ' не найдена -- комната создаётся без её прав');
     const overwrites = [];
     if (parentCh && parentCh.permissionOverwrites)
         for (const ow of parentCh.permissionOverwrites.cache.values ())
