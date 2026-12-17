@@ -1139,6 +1139,7 @@ function dbDumpFmt (_ns, _key, _value)
     }
     if (_ns === 'tempRooms')
         return _head + ' -- личный temp-канал' + (_value.owner ? ' владельца ' + _value.owner : '') +
+            (_value.lobby ? ' | лобби ' + _value.lobby : '') +
             ' | создан ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
     if (_ns === 'banHistory')
     {
@@ -5536,7 +5537,7 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
         // возвращал в неё человека, а уборка тут же её удаляла -- новой комнаты не оставалось.
         if (oldState.channelId && (temp_lobby || temp_category) && (oldState.channelId === temp_lobby ||
             (oldState.channel &&
-             (oldState.channel.parentId || null) === tempParentOf (server, client.guilds.cache.get (server)))))
+             (oldState.channel.parentId || null) === tempRoomParentOf (server, client.guilds.cache.get (server), temp_lobby))))
             await tempSweep (server).catch (console.error);
         // v2.230: комнату получает только тот, кто именно вошёл в лобби (а не сменил там мут/деф).
         if (temp_lobby && newState.channelId === temp_lobby && oldState.channelId !== temp_lobby)
@@ -6954,6 +6955,17 @@ function tempParentOf (server, guild)
     return (lobby && lobby.parentId) || null;
 }
 
+// v2.231: свои комнаты создаются и удаляются только на уровне своего лобби -- в его категории
+// (или в корне, если лобби вне категории). Если лобби нет в кэше, как раньше -- tempParentOf.
+function tempRoomParentOf (server, guild, lobbyId)
+{
+    const lid = lobbyId || (SERVERS[server] && SERVERS[server].temp_lobby) || '';
+    const lobbyCh = lid && guild && guild.channels && guild.channels.cache
+        ? guild.channels.cache.get (lid) : null;
+    if (lobbyCh) return lobbyCh.parentId || null;
+    return tempParentOf (server, guild);
+}
+
 function tempOwnerChannel (guild, catId, uid)
 {
     if (!guild || !guild.channels || !guild.channels.cache || !uid) return null;
@@ -6976,7 +6988,7 @@ async function tempCreateFor (server, member)
     const guild = client.guilds.cache.get (server);
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !lobbyId) return;
-    const catId = tempParentOf (server, guild);
+    const catId = tempRoomParentOf (server, guild, lobbyId);
     const lockKey = server + ':' + (member && member.id);
     if ($tempCreateBusy[lockKey]) return $tempCreateBusy[lockKey];
     const job = tempCreateForNow (server, guild, catId, lobbyId, member)
@@ -7021,7 +7033,7 @@ async function tempCreateForNow (server, guild, catId, lobbyId, member)
     // v2.226: запоминаю свою комнату в базе -- уборка трогает только такие каналы
     try
     {
-        await db (server, 'tempRooms', created.id, { at: Date.now (), owner: String (member.id) });
+        await db (server, 'tempRooms', created.id, { at: Date.now (), owner: String (member.id), lobby: String (lobbyId) });
     }
     catch (e) { console.error ('[temp] не смог запомнить комнату ' + created.id + ': ' + e.message); }
     if (member.voice.channelId === lobbyId)
@@ -7049,8 +7061,6 @@ async function tempSweep (server)
     if (!guild) return;
     // v2.228: без temp_category категория берётся у лобби; если лобби нет в кэше, уборку не делаем
     if (!catId && lobbyId && !guild.channels.cache.get (lobbyId)) return;
-    const featureOn = !!(catId || lobbyId);
-    const wantParent = tempParentOf (server, guild);
     const kv = $db[server] && $db[server]['tempRooms'];
     if (!kv || typeof kv.iterator !== 'function') return;
     let rows = [];
@@ -7062,14 +7072,42 @@ async function tempSweep (server)
     for (let [id, rec] of rows)
     {
         const ch = guild.channels.cache.get (id);
-        // Записи без комнаты (удалена вручную) и записи, чья комната уже не в категории temp-комнат
-        // (категорию сменили или выключили), убираются: иначе они копились бы в базе вечно.
-        if (!ch || !featureOn || (ch.parentId || null) !== wantParent ||
-            ch.type !== ChannelType.GuildVoice || ch.id === lobbyId)
+        // Записи без комнаты (удалена вручную) убираются: иначе они копились бы в базе вечно.
+        if (!ch || ch.type !== ChannelType.GuildVoice || ch.id === lobbyId)
         {
             await db (server, 'tempRooms', id, null).catch (() => {});
             continue;
         }
+        // v2.231: уровень комнаты -- категория (или корень) лобби, которое её создало. У комнаты
+        // в записи хранится id этого лобби (rec.lobby); у старых записей берём лобби из конфига.
+        const recLobby = rec && rec.lobby ? String (rec.lobby) : '';
+        const useLobby = recLobby || lobbyId;
+        let wantParent = null;
+        let knowLevel = false;
+        if (useLobby)
+        {
+            const lobbyCh = guild.channels.cache.get (useLobby);
+            if (lobbyCh)
+            {
+                wantParent = lobbyCh.parentId || null;
+                knowLevel = true;
+            }
+            else if (recLobby)
+            {
+                // лобби, которое создало комнату, сейчас не видно -- уровень неизвестен, не трогаем
+                continue;
+            }
+        }
+        if (!useLobby && !catId)
+        {
+            // ни лобби, ни категории -- temp-логики нет, запись не копим, канал не удаляем
+            await db (server, 'tempRooms', id, null).catch (() => {});
+            continue;
+        }
+        if (!knowLevel) wantParent = tempParentOf (server, guild);
+        // v2.231: комната не на уровне своего лобби (например, её перенесли в другую категорию) --
+        // не удаляем и запись оставляем: вернут обратно -- уборка сработает, когда канал опустеет.
+        if ((ch.parentId || null) !== wantParent) continue;
         let busy = false;
         for (let [, vs] of guild.voiceStates.cache)
             if (vs.channelId === ch.id) { busy = true; break; }
@@ -7092,7 +7130,7 @@ async function tempLobbyCheck (server)
     const guild = client.guilds.cache.get (server);
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !lobbyId) return;
-    const catId = tempParentOf (server, guild);
+    const catId = tempRoomParentOf (server, guild, lobbyId);
     for (let [, vs] of guild.voiceStates.cache)
     {
         if (vs.channelId !== lobbyId) continue;
@@ -10458,6 +10496,32 @@ async function runSelfTest ()
                             await tempSweep (SRV);
                             selfCheck ('temp: без temp_category уборка удаляет свою комнату в категории лобби, чужую не трогает',
                                 rOwn.deleted === 1 && rForeign.deleted === 0 && !rows2.has ('rOwn'));
+                            // v2.231: удаление только на уровне лобби, которое создало комнату
+                            const lobby3 = { id: 'lob3', parentId: 'catL', type: ChannelType.GuildVoice, name: 'Лобби3' };
+                            const moved = mkCh ('m1', '@перенесённая'); moved.parentId = 'catOther';
+                            rows2.set ('m1', { at: 1, owner: 'u1', lobby: 'lob3' });
+                            client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobbyCh], ['lob3', lobby3], ['m1', moved]]) },
+                                voiceStates: { cache: new Map () } });
+                            await tempSweep (SRV);
+                            selfCheck ('temp: комната вне категории своего лобби не удаляется, запись остаётся',
+                                moved.deleted === 0 && rows2.has ('m1'));
+                            moved.parentId = 'catL';
+                            await tempSweep (SRV);
+                            selfCheck ('temp: вернули комнату в категорию своего лобби -- пустая удаляется',
+                                moved.deleted === 1 && !rows2.has ('m1'));
+                            // лобби другое (в своей категории): комната лобби lob3 в catOther не трогается
+                            const lobby4 = { id: 'lob4', parentId: 'catOther', type: ChannelType.GuildVoice, name: 'Лобби4' };
+                            const moved2 = mkCh ('m2', '@вторая'); moved2.parentId = 'catOther';
+                            rows2.set ('m2', { at: 1, owner: 'u2', lobby: 'lob3' });
+                            client.guilds.cache.set (SRV, { channels: { cache: new Map ([['lob1', lobbyCh], ['lob3', lobby3], ['lob4', lobby4], ['m2', moved2]]) },
+                                voiceStates: { cache: new Map () } });
+                            await tempSweep (SRV);
+                            selfCheck ('temp: при двух лобби комната удаляется только на уровне своего лобби',
+                                moved2.deleted === 0 && rows2.has ('m2'));
+                            moved2.parentId = 'catL';
+                            await tempSweep (SRV);
+                            selfCheck ('temp: комнату второго лобби вернули к своему лобби -- удаляется',
+                                moved2.deleted === 1 && !rows2.has ('m2'));
                         }
                         finally
                         {
