@@ -7197,7 +7197,6 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     [
         PermissionsBitField.Flags.ManageChannels,
         ...Object.keys (roomBundle).map (key => PermissionsBitField.Flags[key]),
-        PermissionsBitField.Flags.Stream,
     ];
     // v2.238: права категории не теряем. Discord при создании канала с переданным списком
     // permissionOverwrites НЕ копирует права категории -- переданный список становится всем списком.
