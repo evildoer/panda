@@ -4300,8 +4300,13 @@ function ownerCatchUpPatch (server, channel, uid, member)
 // member -- только этот участник (смена роли, вход в канал), channel -- только этот канал (вход в канал).
 // Если роли для управления нет или ограничение выключено, участников не запрашиваю: набор прав
 // тогда известен без ролей.
-async function catchUpOwnerRights (server, member = null, onlyChannel = null)
+// v2.223: cached: true -- только по уже заряженным участникам, без запросов к Discord (для
+// периодического обхода: он идёт раз в 10 минут, а не каждые 45 секунд).
+const OWNER_CATCHUP_EVERY_MS = 10 * 60 * 1000;
+var $ownerCatchUpAt = {};
+async function catchUpOwnerRights (server, member = null, onlyChannel = null, opts = {})
 {
+    const cached = !!(opts && opts.cached);
     if (member && member.user && member.user.bot) return 0;
     const guild = onlyChannel && onlyChannel.guild ? onlyChannel.guild : client.guilds.cache.get (server);
     if (!guild) return 0;
@@ -4320,8 +4325,10 @@ async function catchUpOwnerRights (server, member = null, onlyChannel = null)
             if (needRoles)
             {
                 m = (member && member.id === uid) ? member : (guild.members.cache.get (uid) || null);
+                if (!m && cached) continue;
                 if (!m) m = await guild.members.fetch ({ user: uid }).catch (() => null);
                 if (!m || (m.user && m.user.bot)) continue;
+                if (cached && (m.partial || !m.roles || !m.roles.cache || m.roles.cache.size === 0)) continue;
                 m = await memberWithRoles (server, guild, m);
             }
             const patch = ownerCatchUpPatch (server, ch, uid, m);
@@ -4342,6 +4349,15 @@ async function catchUpOwnerRights (server, member = null, onlyChannel = null)
         }
     }
     return fixed;
+}
+
+// v2.223: редкий фоновый проход (раз в 10 минут на сервер) -- только по кэшу.
+async function ownerCatchUpTick (server)
+{
+    const now = Date.now ();
+    if (now - ($ownerCatchUpAt[server] || 0) < OWNER_CATCHUP_EVERY_MS) return;
+    $ownerCatchUpAt[server] = now;
+    return catchUpOwnerRights (server, null, null, { cached: true });
 }
 
 async function ownersOf (channel)
@@ -7750,7 +7766,7 @@ client.on
                             () => sweepNicks (server),
                             () => tempSweep (server),
                             () => tempLobbyCheck (server),
-                            () => catchUpOwnerRights (server),
+                            () => ownerCatchUpTick (server),
                         ];
                         for (let step of steps)
                         {
@@ -10250,6 +10266,21 @@ async function runSelfTest ()
                         const n3 = await catchUpOwnerRights (SRV, withRole, ch3);
                         selfCheck ('догон: владельца чужого id при проверке одного участника не трогаем',
                             n3 === 0 && edits3.length === 0, edits3);
+                        const edits4 = [];
+                        const ch4 = chan ('u2', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers', 'ManageRoles', 'MoveMembers'));
+                        ch4.type = ChannelType.GuildVoice; ch4.name = 'кэш';
+                        ch4.permissionOverwrites.edit = async (uid, patch) => { edits4.push ([uid, patch]); };
+                        ch4.guild = { channels: { cache: new Map ([['c4', ch4]]) }, members: {
+                            cache: new Map (),
+                            fetch: async () => { throw new Error ('в режиме кэша Discord звать нельзя'); },
+                        } };
+                        const n4 = await catchUpOwnerRights (SRV, null, ch4, { cached: true });
+                        selfCheck ('догон по кэшу: участника нет в кэше -- Discord не трогаем',
+                            n4 === 0 && edits4.length === 0, edits4);
+                        ch4.guild.members.cache.set ('u2', Object.assign ({}, noRole, { id: 'u2' }));
+                        const n5 = await catchUpOwnerRights (SRV, null, ch4, { cached: true });
+                        selfCheck ('догон по кэшу: участник в кэше -- лишние права снимаются без запросов',
+                            n5 === 1 && edits4.length === 1 && edits4[0][1].ManageRoles === null && edits4[0][1].MoveMembers === null, edits4);
                     }
                 }
                 selfCheck ('владелец: любое из пяти личных прав -- владелец',
