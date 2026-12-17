@@ -1137,6 +1137,9 @@ function dbDumpFmt (_ns, _key, _value)
         return _head + ' -- ролей ' + _roles.length + ': ' + (_roles.join (', ') || '--') +
             ' | записано ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
     }
+    if (_ns === 'tempRooms')
+        return _head + ' -- личный temp-канал' + (_value.owner ? ' владельца ' + _value.owner : '') +
+            ' | создан ' + (_value.at ? dbDumpDate (_value.at) : 'без даты');
     if (_ns === 'banHistory')
     {
         const _ev = Array.isArray (_value.events) ? _value.events : [];
@@ -1274,7 +1277,7 @@ function dbDumpCli ()
         }
         console.log ('[dump] записей ' + _rows.length + ': открытых ' + _plain + ', зашифрованных ' + _enc +
             ', нечитаемых ' + _bad + (_only ? ' | по фильтру: ' + _shown + ' из ' + _rows.length : ''));
-        const _order = ['memberRoles', 'banHistory', 'membersBanTimeout', 'musicState', 'channelsBusy'];
+        const _order = ['memberRoles', 'banHistory', 'tempRooms', 'membersBanTimeout', 'musicState', 'channelsBusy'];
         const _nsKeys = [..._byNs.keys ()].sort ((a, b) =>
         {
             const _ia = _order.indexOf (a), _ib = _order.indexOf (b);
@@ -3059,6 +3062,7 @@ for (let _server in SERVERS)
     $db[_server]['dnsbook']           = dbMake (_server, 'dnsbook');   // своя книга имён и адресов (DNS -- только справочная)
     $db[_server]['memberRoles']       = dbMake (_server, 'memberRoles');
     $db[_server]['banHistory']        = dbMake (_server, 'banHistory');
+    $db[_server]['tempRooms']         = dbMake (_server, 'tempRooms');   // v2.226: личные temp-каналы, которые создал бот
 }
 
 async function dbFixAuthorsCli ()
@@ -7000,6 +7004,12 @@ async function tempCreateForNow (server, guild, catId, lobbyId, member)
     .catch (e => { console.error ('[temp] ошибка создания: ' + e.message); return null; });
     if (!created) return;
     console.log ('[' + (d()) + '] [temp] создал ' + created.name + ' для ' + member.user.username);
+    // v2.226: запоминаю свою комнату в базе -- уборка трогает только такие каналы
+    try
+    {
+        await db (server, 'tempRooms', created.id, { at: Date.now (), owner: String (member.id) });
+    }
+    catch (e) { console.error ('[temp] не смог запомнить комнату ' + created.id + ': ' + e.message); }
     if (member.voice.channelId === lobbyId)
         await member.voice.setChannel (created.id)
             .catch (e => console.error ('[temp] ошибка перевода: ' + e.message));
@@ -7015,21 +7025,41 @@ async function tempCreateForNow (server, guild, catId, lobbyId, member)
     await tempSweep (server);
 }
 
+// v2.226: уборка удаляет ТОЛЬКО свои комнаты -- те, что бот создал через лобби и запомнил
+// в базе (tempRooms). Пустой голосовой канал в temp_category, созданный человеком, не трогается.
 async function tempSweep (server)
 {
     const guild = client.guilds.cache.get (server);
     const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !catId) return;
-    for (let [, ch] of guild.channels.cache)
+    const kv = $db[server] && $db[server]['tempRooms'];
+    if (!kv || typeof kv.iterator !== 'function') return;
+    let rows = [];
+    try
     {
+        for await (const [key, value] of kv.iterator ()) rows.push ([String (key), value]);
+    }
+    catch (e) { console.error ('[temp] уборка: не смог прочитать список своих комнат: ' + e.message); return; }
+    for (let [id, rec] of rows)
+    {
+        const ch = guild.channels.cache.get (id);
+        if (!ch)
+        {
+            await db (server, 'tempRooms', id, null).catch (() => {});
+            continue;
+        }
         if (ch.parentId !== catId || ch.type !== ChannelType.GuildVoice || ch.id === lobbyId) continue;
         let busy = false;
         for (let [, vs] of guild.voiceStates.cache)
             if (vs.channelId === ch.id) { busy = true; break; }
         if (busy) continue;
         await ch.delete ('PANDAMIA: pustoy lichny kanal')
-            .then (() => console.log ('[' + (d()) + '] [temp] удалил пустой ' + ch.name))
+            .then (async () =>
+            {
+                console.log ('[' + (d()) + '] [temp] удалил пустой ' + ch.name);
+                await db (server, 'tempRooms', id, null).catch (() => {});
+            })
             .catch (e => console.error ('[temp] ошибка удаления: ' + e.message));
     }
 }
@@ -10315,6 +10345,53 @@ async function runSelfTest ()
                             tempOwnerChannel ({ channels: { cache: new Map ([['f1', foreign]]) } }, 'cat1', 'u1') === null);
                         selfCheck ('temp: своя комната ищется по личному ManageChannels в своей категории',
                             tempOwnerChannel (fakeG, 'cat1', 'u1') === own);
+                    }
+                    {
+                        // v2.226: уборка удаляет только комнаты, созданные ботом (tempRooms);
+                        // чужой пустой войс в категории и своя занятая комната не трогаются.
+                        const prevCfg = SERVERS[SRV];
+                        SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_category: 'cat1', temp_lobby: 'lob1' });
+                        const prevDb = $db[SRV];
+                        const rowsMap = new Map ([['own1', { at: 1, owner: 'u1' }], ['gone1', { at: 1, owner: 'u2' }],
+                            ['own2', { at: 1, owner: 'u3' }]]);
+                        const fakeKv = {
+                            iterator: async function* () { for (const kv of [...rowsMap.entries ()]) yield kv; },
+                            delete: async id => { rowsMap.delete (id); },
+                            set: async (id, v) => { rowsMap.set (id, v); },
+                        };
+                        $db[SRV] = { tempRooms: fakeKv };
+                        const mkCh = (id, name) =>
+                        {
+                            const ch = { id, parentId: 'cat1', type: ChannelType.GuildVoice, name, deleted: 0,
+                                delete: async () => { ch.deleted++; } };
+                            return ch;
+                        };
+                        const own1 = mkCh ('own1', '@свой');
+                        const foreign1 = mkCh ('foreign1', 'чужой пустой');
+                        const busyOwn = mkCh ('own2', 'занятый');
+                        const fakeGuild = {
+                            channels: { cache: new Map ([['own1', own1], ['foreign1', foreign1], ['own2', busyOwn]]) },
+                            voiceStates: { cache: new Map ([['u3', { channelId: 'own2' }]]) },
+                        };
+                        const prevGuild = client.guilds.cache.get (SRV);
+                        client.guilds.cache.set (SRV, fakeGuild);
+                        try
+                        {
+                            await tempSweep (SRV);
+                            selfCheck ('temp: уборка удаляет свою пустую комнату',
+                                own1.deleted === 1 && !rowsMap.has ('own1'), [...rowsMap.keys ()]);
+                            selfCheck ('temp: уборка не трогает чужой пустой канал в категории', foreign1.deleted === 0);
+                            selfCheck ('temp: уборка не трогает свою комнату, где сидят',
+                                busyOwn.deleted === 0 && rowsMap.has ('own2'));
+                            selfCheck ('temp: запись об уже удалённой комнате убирается', !rowsMap.has ('gone1'));
+                        }
+                        finally
+                        {
+                            if (prevGuild === undefined) client.guilds.cache.delete (SRV);
+                            else client.guilds.cache.set (SRV, prevGuild);
+                            if (prevDb === undefined) delete $db[SRV]; else $db[SRV] = prevDb;
+                            SERVERS[SRV] = prevCfg;
+                        }
                     }
                 }
                 {
