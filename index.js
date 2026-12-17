@@ -4278,6 +4278,72 @@ function ownerBundlePatch (server, channel, uid, member)
     return bundle;
 }
 
+// v2.222: догнать доп. права владельца (ManageRoles и MoveMembers) после смены role_for_manage,
+// role_for_manage_toggle или роли у самого владельца. Возвращаю патч для правки прав канала или null,
+// если всё уже как надо. Без личного ManageChannels канал не трогаю. Лишние ManageRoles/MoveMembers
+// снимаю (null -- убрать из личных разрешений, а не запретить), MuteMembers/DeafenMembers добавляю,
+// если их почему-то нет; Speak не трогаю.
+function ownerCatchUpPatch (server, channel, uid, member)
+{
+    if (!hasPersonalManageChannel (channel, uid)) return null;
+    const ow = channel.permissionOverwrites.cache.get (uid);
+    const bundle = ownerBundleOf (server, member);
+    const patch = {};
+    for (const key of Object.keys (bundle))
+        if (bundle[key] && !ow.allow.has (PermissionsBitField.Flags[key])) patch[key] = true;
+    for (const key of ['ManageRoles', 'MoveMembers'])
+        if (!bundle[key] && ow.allow.has (PermissionsBitField.Flags[key])) patch[key] = null;
+    return Object.keys (patch).length ? patch : null;
+}
+
+// v2.222: "догон" прав владельца по всем голосовым каналам сервера (и обычным, и личным temp).
+// member -- только этот участник (смена роли, вход в канал), channel -- только этот канал (вход в канал).
+// Если роли для управления нет или ограничение выключено, участников не запрашиваю: набор прав
+// тогда известен без ролей.
+async function catchUpOwnerRights (server, member = null, onlyChannel = null)
+{
+    if (member && member.user && member.user.bot) return 0;
+    const guild = onlyChannel && onlyChannel.guild ? onlyChannel.guild : client.guilds.cache.get (server);
+    if (!guild) return 0;
+    const needRoles = !roleForManageAll (server) && !!(SERVERS[server] && SERVERS[server].role_for_manage);
+    const channels = onlyChannel ? [onlyChannel] : [...guild.channels.cache.values ()];
+    let fixed = 0;
+    for (const ch of channels)
+    {
+        if (!ch || ch.type !== ChannelType.GuildVoice || !ch.permissionOverwrites || !ch.permissionOverwrites.cache) continue;
+        for (const [uid, ow] of ch.permissionOverwrites.cache)
+        {
+            if (ow.type !== 1 || !hasOwnerRights (ow.allow)) continue;
+            if (!hasPersonalManageChannel (ch, uid)) continue;
+            if (member && uid !== member.id) continue;
+            let m = null;
+            if (needRoles)
+            {
+                m = (member && member.id === uid) ? member : (guild.members.cache.get (uid) || null);
+                if (!m) m = await guild.members.fetch ({ user: uid }).catch (() => null);
+                if (!m || (m.user && m.user.bot)) continue;
+                m = await memberWithRoles (server, guild, m);
+            }
+            const patch = ownerCatchUpPatch (server, ch, uid, m);
+            if (!patch) continue;
+            try
+            {
+                await ch.permissionOverwrites.edit (uid, patch);
+                fixed++;
+                const who = m ? uuu (m) : u (uid);
+                const what = (patch.ManageRoles === true || patch.MoveMembers === true)
+                    ? 'добавил ManageRoles и MoveMembers'
+                    : (patch.ManageRoles === null || patch.MoveMembers === null)
+                        ? 'снял лишние ManageRoles и MoveMembers'
+                        : 'добавил MuteMembers и DeafenMembers';
+                console.log ('[' + (d()) + '] [владелец] догнал права: ' + who + ' в «' + code (cc (ch)) + '» -- ' + what);
+            }
+            catch (e) { console.error ('[владелец] догнать права в «' + ch.name + '» не вышло: ' + e.message); }
+        }
+    }
+    return fixed;
+}
+
 async function ownersOf (channel)
 {
     var owners = channel
@@ -4723,6 +4789,12 @@ client.on
                 server, newMember
             )
             .catch (console.error);
+            // v2.222: у человека появилась или пропала роль role_for_manage -- догоняю доп. права
+            // в его каналах (в том числе в старом личном temp-канале).
+            const role = SERVERS[server].role_for_manage || '';
+            if (!roleForManageAll (server) && role &&
+                oldMember.roles.cache.has (role) !== newMember.roles.cache.has (role))
+                await catchUpOwnerRights (server, newMember).catch (console.error);
         }
     }
 );
@@ -5432,6 +5504,11 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
             server, newState.member
         )
         .catch (console.error);
+        // v2.222: вошёл в голосовой канал, где он владелец (личный ManageChannels), -- догоняю
+        // доп. права по текущей настройке (роль могла измениться, пока бота не было рядом).
+        if (newState.member && !newState.member.user.bot && newState.channel &&
+            newState.channelId !== oldState.channelId)
+            await catchUpOwnerRights (server, newState.member, newState.channel).catch (console.error);
         let temp_lobby = SERVERS[server].temp_lobby || '';
         let temp_category = SERVERS[server].temp_category || '';
         if (temp_lobby && newState.channelId === temp_lobby)
@@ -7651,6 +7728,9 @@ client.on
             await sweepSavedRoles (server);
             await sweepBanHistory (server);
             await tempSweep (server);
+            // v2.222: после запуска догоняю доп. права владельцев: role_for_manage или
+            // role_for_manage_toggle могли поменяться, пока бот был выключен.
+            await catchUpOwnerRights (server);
         }
         srvEnter ('');
         setInterval
@@ -7670,6 +7750,7 @@ client.on
                             () => sweepNicks (server),
                             () => tempSweep (server),
                             () => tempLobbyCheck (server),
+                            () => catchUpOwnerRights (server),
                         ];
                         for (let step of steps)
                         {
@@ -10071,8 +10152,8 @@ async function runSelfTest ()
             const SRV = '__selftest_srv__';
             const prevSrv = SERVERS[SRV];
             const setSrv = s => { SERVERS[SRV] = Object.assign ({ name: 'selftest', allow: false }, s); };
-            const withRole = { roles: { cache: new Map ([['role1', {}]]) } };
-            const noRole = { roles: { cache: new Map ([['everyone', {}]]) } };
+            const withRole = { id: 'u1', user: { username: 'с ролью', bot: false }, roles: { cache: new Map ([['role1', {}]]) } };
+            const noRole = { id: 'u1', user: { username: 'без роли', bot: false }, roles: { cache: new Map ([['everyone', {}]]) } };
             const perm = (...names) => new PermissionsBitField (names.map (n => PermissionsBitField.Flags[n]));
             const chan = (uid, allow, type = 1) =>
                 ({ permissionOverwrites: { cache: new Map ([[uid, { type, allow }]]) } });
@@ -10118,6 +10199,59 @@ async function runSelfTest ()
                     ownerBundlePatch (SRV, chan ('u1', perm ('ManageRoles')), 'u1', withRole) === null);
                 selfCheck ('владелец: ManageChannels от роли -- не владелец и патча нет',
                     ownerBundlePatch (SRV, chan ('u1', perm ('ManageChannels'), 0), 'u1', noRole) === null);
+                {
+                    const chFull = chan ('u1', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers', 'ManageRoles', 'MoveMembers'));
+                    const cNo = ownerCatchUpPatch (SRV, chFull, 'u1', noRole);
+                    selfCheck ('догон: без роли лишние ManageRoles/MoveMembers снимаются',
+                        !!cNo && cNo.ManageRoles === null && cNo.MoveMembers === null && !cNo.Speak, cNo);
+                    selfCheck ('догон: с ролью всё на месте -- патча нет',
+                        ownerCatchUpPatch (SRV, chFull, 'u1', withRole) === null);
+                    const chMiss = chan ('u1', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers'));
+                    const cYes = ownerCatchUpPatch (SRV, chMiss, 'u1', withRole);
+                    selfCheck ('догон: с ролью недостающие ManageRoles/MoveMembers добавляются',
+                        !!cYes && cYes.ManageRoles === true && cYes.MoveMembers === true && !cYes.Speak, cYes);
+                    const cBare = ownerCatchUpPatch (SRV, chan ('u1', perm ('ManageChannels')), 'u1', noRole);
+                    selfCheck ('догон: без мута и глухоты они тоже добавляются',
+                        !!cBare && cBare.MuteMembers === true && cBare.DeafenMembers === true && !cBare.Speak, cBare);
+                    setSrv ({ role_for_manage_toggle: false });
+                    const cAll = ownerCatchUpPatch (SRV, chMiss, 'u1', null);
+                    selfCheck ('догон: ограничение выключено -- роли и перенос добавляются без участника',
+                        !!cAll && cAll.ManageRoles === true && cAll.MoveMembers === true, cAll);
+                    setSrv ({ role_for_manage: 'role1', role_for_manage_toggle: true });
+                    selfCheck ('догон: без личного ManageChannels не трогаем',
+                        ownerCatchUpPatch (SRV, chan ('u1', perm ('ManageRoles', 'MoveMembers')), 'u1', noRole) === null);
+                    selfCheck ('догон: всё уже как надо -- патча нет',
+                        ownerCatchUpPatch (SRV, chMiss, 'u1', noRole) === null);
+                    {
+                        const edits1 = [];
+                        const ch1 = chan ('u1', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers', 'ManageRoles', 'MoveMembers'));
+                        ch1.type = ChannelType.GuildVoice; ch1.name = 'тест';
+                        ch1.permissionOverwrites.edit = async (uid, patch) => { edits1.push ([uid, patch]); };
+                        const g1 = { channels: { cache: new Map ([['c1', ch1]]) }, members: { cache: new Map ([['u1', noRole]]) } };
+                        ch1.guild = g1;
+                        const n1 = await catchUpOwnerRights (SRV, noRole, ch1);
+                        selfCheck ('догон: у владельца без роли лишние права снимаются правкой канала',
+                            n1 === 1 && edits1.length === 1 && edits1[0][0] === 'u1' &&
+                            edits1[0][1].ManageRoles === null && edits1[0][1].MoveMembers === null, edits1);
+                        const edits2 = [];
+                        const ch2 = chan ('u1', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers'));
+                        ch2.type = ChannelType.GuildVoice; ch2.name = 'тест';
+                        ch2.permissionOverwrites.edit = async (uid, patch) => { edits2.push ([uid, patch]); };
+                        const g2 = { channels: { cache: new Map ([['c2', ch2]]) }, members: { cache: new Map ([['u1', withRole]]) } };
+                        ch2.guild = g2;
+                        const n2 = await catchUpOwnerRights (SRV, withRole, ch2);
+                        selfCheck ('догон: у владельца с ролью права добавляются правкой канала',
+                            n2 === 1 && edits2.length === 1 && edits2[0][1].ManageRoles === true && edits2[0][1].MoveMembers === true, edits2);
+                        const edits3 = [];
+                        const ch3 = chan ('u2', perm ('ManageChannels'));
+                        ch3.type = ChannelType.GuildVoice; ch3.name = 'чужой';
+                        ch3.permissionOverwrites.edit = async (uid, patch) => { edits3.push ([uid, patch]); };
+                        ch3.guild = { channels: { cache: new Map ([['c3', ch3]]) }, members: { cache: new Map () } };
+                        const n3 = await catchUpOwnerRights (SRV, withRole, ch3);
+                        selfCheck ('догон: владельца чужого id при проверке одного участника не трогаем',
+                            n3 === 0 && edits3.length === 0, edits3);
+                    }
+                }
                 selfCheck ('владелец: любое из пяти личных прав -- владелец',
                     OWNER_RIGHTS.every (f => hasOwnerRights (new PermissionsBitField (f)) === true));
                 selfCheck ('владелец: Speak и Connect владельцем не делают', hasOwnerRights (perm ('Speak', 'Connect')) === false);
