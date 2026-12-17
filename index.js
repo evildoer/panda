@@ -2963,7 +2963,9 @@ if (process.argv.slice (2).some (_a => /^compact$/i.test (_a)))
     try { _code = dbCompactCli (); } catch (e) { console.log ('[compact] ошибка: ' + ((e && e.message) || e)); }
     $cliDone (_code);
 }
-dbStartupGuard ();
+// v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
+// с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
+if (BOT_RUN || cliCmdName !== 'selftest') dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
     {
