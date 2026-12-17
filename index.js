@@ -5538,7 +5538,8 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
             (oldState.channel &&
              (oldState.channel.parentId || null) === tempParentOf (server, client.guilds.cache.get (server)))))
             await tempSweep (server).catch (console.error);
-        if (temp_lobby && newState.channelId === temp_lobby)
+        // v2.230: комнату получает только тот, кто именно вошёл в лобби (а не сменил там мут/деф).
+        if (temp_lobby && newState.channelId === temp_lobby && oldState.channelId !== temp_lobby)
             await tempCreateFor (server, newState.member).catch (console.error);
         if (newState.channel === null && newState.channelId)
         {
@@ -6941,8 +6942,7 @@ async function sweepNicks (server)
 }
 
 // v2.224: личный temp-канал -- только тот, где у человека ЛИЧНО ManageChannels (он владелец).
-// Раньше подходила любая запись прав: ограничение (деф) в чужой temp-комнате принималось за
-// свою, и бот возвращал человека в комнату, из которой его только что выкинули.
+// С v2.230 используется в tempLobbyCheck: не создавать новую комнату тому, у кого своя уже есть.
 // v2.228: temp_category можно не задавать -- тогда комната живёт в категории лобби (или без
 // категории, если лобби вне категории). Функция возвращает id этой категории или null.
 function tempParentOf (server, guild)
@@ -6987,16 +6987,11 @@ async function tempCreateFor (server, member)
 async function tempCreateForNow (server, guild, catId, lobbyId, member)
 {
     member = await memberWithRoles (server, guild, member);
-    // v2.229: сперва убираем опустевшую старую комнату (если она без людей), чтобы после дефа
-    // человек получил новую комнату с чистыми правами, а не вернулся в прежнюю.
+    // v2.230: комната создаётся только тому, кто сейчас в лобби, и всегда новая. Раньше бот искал
+    // старую комнату человека и возвращал его туда; теперь прежняя комната остаётся (например, с
+    // людьми) до опустения, а вошедший в лобби получает новую комнату с чистыми правами.
+    if (!member || !member.voice || member.voice.channelId !== lobbyId) return;
     await tempSweep (server);
-    let exists = tempOwnerChannel (guild, catId, member.id);
-    if (exists)
-    {
-        if (member.voice.channelId && member.voice.channelId !== exists.id)
-            await member.voice.setChannel (exists.id).catch (() => {});
-        return;
-    }
     let name = '@' + (member.nickname || member.user.username);
     const tempBundle = ownerBundleOf (server, member);
     const tempAllow =
@@ -7097,12 +7092,16 @@ async function tempLobbyCheck (server)
     const guild = client.guilds.cache.get (server);
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !lobbyId) return;
+    const catId = tempParentOf (server, guild);
     for (let [, vs] of guild.voiceStates.cache)
     {
         if (vs.channelId !== lobbyId) continue;
         let member = vs.member || await guild.members.fetch (vs.id).catch (() => null);
-        if (member && !member.user.bot)
-            await tempCreateFor (server, member).catch (e => console.error ('[temp] ошибка лобби: ' + e.message));
+        if (!member || !member.user || member.user.bot) continue;
+        // v2.230: это только подстраховка (человек в лобби, а комнаты у него ещё нет). Если своя
+        // комната в категории уже есть, новую не плодим -- иначе проверка каждые 45 с создавала бы её снова.
+        if (tempOwnerChannel (guild, catId, member.id)) continue;
+        await tempCreateFor (server, member).catch (e => console.error ('[temp] ошибка лобби: ' + e.message));
     }
 }
 
