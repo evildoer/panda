@@ -51,6 +51,8 @@
 //     а следующий `node .` снова берёт его под присмотр (v2.166);
 //   - живой бот и живая нянька -- второй `node .` не поднимает ни бота, ни няньку: у бота уже есть
 //     присмотр (замок logs/supervisor.pid), и говорит об этом одной строкой.
+//   - v2.237: `node . restart` кладёт просьбу logs/bot.restart с pid няньки -- нянька сама просит бота
+//     сохранить очередь и выйти и поднимает его заново в этом же окне (лог остаётся на месте).
 //
 // Проверочные ручки (только для песочницы, в обычной работе не нужны):
 //   PANDAMIA_BOT_MAIN          -- что запускать вместо '.' (подставной скрипт)
@@ -115,6 +117,27 @@ function askBotToStop ()
         log ('не смог положить просьбу остановиться в ' + pathMod.join (LOG_DIR, 'bot.stop') + ': ' + ((e && e.message) || e));
         return false;
     }
+}
+// v2.237 -- просьба `node . restart`: новая консоль кладёт сюда pid няньки, а нянька сама просит бота
+// сохранить очередь и выйти, потом поднимает его заново в этом же окне (живой лог остаётся на месте).
+function restartRequestFile ()
+{
+    return pathMod.join (LOG_DIR, 'bot.restart');
+}
+function readRestartRequestPid ()
+{
+    return readLockPid (restartRequestFile ());
+}
+function clearRestartRequest (pid)
+{
+    try
+    {
+        const f = restartRequestFile ();
+        if (!fsMod.existsSync (f)) return;
+        if (pid && readLockPid (f) !== pid) return;
+        fsMod.unlinkSync (f);
+    }
+    catch (e) {}
 }
 // v2.166 -- нянька и её замок. Двум нянькам нельзя: на одно падение бота каждая подняла бы по боту,
 // и они рвали бы друг другу голос. Замок -- logs/supervisor.pid: живой чужой pid -- второй не встаёт,
@@ -223,6 +246,10 @@ function log (line)
 let child = null;
 let stopping = false;
 let startedAt = 0;
+let restarting = false;
+let restartAskedAt = 0;
+let restartDeadline = 0;
+let crashTimer = null;
 const crashes = [];
 
 // v2.186 -- afterCrash: бота поднимаю после падения, а не впервые. Бот по этой метке не шлёт стартовую
@@ -259,6 +286,17 @@ function start (afterCrash)
             log ('бот остановлен' + (typeof code === 'number' ? ' (код ' + code + ')' : '') + ' -- супервизор выходит');
             process.exit (typeof code === 'number' ? code : 0);
         }
+        if (restarting)
+        {
+            restarting = false;
+            forgetBotStopRequest ();
+            clearBotExitNote ();
+            clearRestartRequest (process.pid);
+            log ('бот остановлен по `node . restart`' + (typeof code === 'number' ? ' (код ' + code + ')' : '') +
+                ' -- запускаю его заново в этом же окне');
+            start (false);
+            return;
+        }
         if (code === 0)
         {
             log ('бот вышел сам (код 0, прожил ' + lived + ' с) -- не поднимаю: так закрывают вручную');
@@ -283,7 +321,7 @@ function restartAfterCrash ()
     }
     const wait = BACKOFF_MS[Math.min (crashes.length - 1, BACKOFF_MS.length - 1)];
     log ('подниму через ' + Math.round (wait / 1000) + ' с (падение ' + crashes.length + ' из ' + RESTART_LIMIT + ')');
-    setTimeout (() => start (true), wait);
+    crashTimer = setTimeout (() => { crashTimer = null; start (true); }, wait);
 }
 
 // v2.166 -- «приёмыш»: бот уже играет, а няньки у него нет (её сняли жёстко, окно закрыли или бота
@@ -309,6 +347,17 @@ function adoptBot (pid)
             log ('бот остановлен' + (mine ? ' (код ' + mine.code + ')' : '') + ' -- супервизор выходит');
             process.exit (mine && typeof mine.code === 'number' ? mine.code : 0);
         }
+        if (restarting)
+        {
+            restarting = false;
+            forgetBotStopRequest ();
+            clearBotExitNote ();
+            clearRestartRequest (process.pid);
+            log ('бот остановлен по `node . restart`' + (mine ? ' (код ' + mine.code + ')' : '') +
+                ' -- запускаю его заново в этом же окне');
+            start (false);
+            return;
+        }
         if (mine && mine.code === 0)
         {
             log ('бот вышел сам (код 0, под присмотром был ' + lived + ' с) -- не поднимаю: так закрывают вручную');
@@ -332,6 +381,8 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'])
     {
         if (stopping) return;
         stopping = true;
+        restarting = false;
+        clearRestartRequest (process.pid);
         if (!child && !adoptedPid)
         {
             log ('останавливаюсь по сигналу ' + sig + ': бот сейчас не запущен (ждём паузу перед перезапуском) -- выхожу');
@@ -358,12 +409,55 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'])
         if (force.unref) force.unref ();
     });
 
+// v2.237 -- слежу за просьбой `node . restart` (файл bot.restart с моим pid): бот сохраняет очередь и
+// выходит, я поднимаю его заново в этом же окне; если бот в паузе после падения -- запускаю сразу.
+function restartWatchTick ()
+{
+    const want = readRestartRequestPid ();
+    if (!want || want !== process.pid) return;
+    if (stopping) { clearRestartRequest (process.pid); return; }
+    const botThere = !!child || !!adoptedPid;
+    if (restarting)
+    {
+        if (!botThere) return;
+        if (Date.now () - restartAskedAt >= 1500)
+        {
+            restartAskedAt = Date.now ();
+            askBotToStop ();
+        }
+        if (Date.now () > restartDeadline)
+        {
+            restarting = false;
+            clearRestartRequest (process.pid);
+            log ('бот не ответил на просьбу о перезапуске за 20 с -- перезапуск отменён, бот играет дальше');
+        }
+        return;
+    }
+    crashes.length = 0;
+    if (!botThere)
+    {
+        if (crashTimer) { clearTimeout (crashTimer); crashTimer = null; }
+        clearRestartRequest (process.pid);
+        log ('просьба `node . restart`: бот сейчас не запущен -- запускаю заново в этом же окне');
+        start (false);
+        return;
+    }
+    restarting = true;
+    restartAskedAt = Date.now ();
+    restartDeadline = Date.now () + 20000;
+    log ('просьба `node . restart`: прошу бота сохранить очередь и выйти -- потом подниму его заново в этом же окне');
+    if (!askBotToStop ()) log ('замок бота пока не прочитан -- попробую ещё раз через пару секунд');
+}
+
 const supBusy = claimSupervisorLock ();
 if (supBusy)
 {
     log (supBusy + ' -- выхожу; бот при этом играет, и останавливать его не нужно');
     process.exit (0);
 }
+process.on ('exit', () => { try { if (readRestartRequestPid () === process.pid) fsMod.unlinkSync (restartRequestFile ()); } catch (e) {} });
+const restartWatch = setInterval (restartWatchTick, 500);
+if (restartWatch.unref) restartWatch.unref ();
 log ('PANDAMIA супервизор: держу бота запущенным. Ctrl+C -- остановить обоих (бот выйдет по-хорошему, очередь и позиция целы).');
 log ('правило: упадёт бот -- подниму его сам (паузы 2, 5, 15, 30, 60 с); закроют вручную (код 0) -- не поднимаю; меня снимут грубо -- бот доиграет без присмотра, а следующий `node .` вернёт меня к нему (остановить: `node . stop`).');
 const liveBot = botLockPid ();

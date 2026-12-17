@@ -418,6 +418,132 @@ function logBaseName (p)
 }
 const LOG_BASE = logBaseName (PREFIX);
 const LOG_KEEP_MONTHS = Math.max (0, Math.round (Number (log_keep_months) || 0));
+
+// v2.237 -- `node . restart` обрабатывается ЗДЕСЬ, до загрузки тяжёлых модулей (discord.js, база, музыка,
+// сеть): процесс-обёртка не держит чужих таймеров. Если бот под присмотром живой няньки, новая консоль
+// просит её перезапустить бота у неё в окне (файл logs/bot.restart, живой лог остаётся на месте). Если няньки
+// нет или старая не отвечает -- останавливаю бота (очередь сохраняется), при необходимости завершаю старую
+// няньку (только когда бот уже остановлен) и поднимаю новую прямо в этой консоли.
+if (process.argv.slice (2).some (_a => /^restart$/i.test (String (_a))))
+{
+    const _rfs = fsLog, _rpath = pathMod;
+    const _rf = _n => _rpath.join (LOG_DIR, _n);
+    const _rSleep = ms => { try { Atomics.wait (new Int32Array (new SharedArrayBuffer (4)), 0, 0, ms); } catch (e) { } };
+    const _rPid = _file => { try { return parseInt (String (_rfs.readFileSync (_file, 'utf8')).replace (/\D+/g, ''), 10) || 0; } catch (e) { return 0; } };
+    const _rAlive = _pid => { if (!_pid || _pid === process.pid) return false; try { process.kill (_pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); } };
+    const _rBotPid = () => { const _p = _rPid (_rf ('bot.pid')); return _rAlive (_p) ? _p : 0; };
+    const _rSupPid = () => { const _p = _rPid (_rf ('supervisor.pid')); return _rAlive (_p) ? _p : 0; };
+    const _rSay = _s => { try { process.stdout.write ('[restart] ' + _s + '\n'); } catch (e) { } };
+    const _rReq = _rf ('bot.restart'), _rStop = _rf ('bot.stop');
+    const _rDropReq = _pid => { try { if (!_rfs.existsSync (_rReq)) return; if (_pid && _rPid (_rReq) !== _pid) return; _rfs.unlinkSync (_rReq); } catch (e) { } };
+    const _rDropStop = () => { try { if (_rfs.existsSync (_rStop)) _rfs.unlinkSync (_rStop); } catch (e) { } };
+    const _rWrite = (_file, _text) => { _rfs.mkdirSync (LOG_DIR, { recursive: true }); _rfs.writeFileSync (_file, _text); };
+    const _rAskStop = _pid =>
+    {
+        try { _rWrite (_rStop, String (_pid)); }
+        catch (e) { _rSay ('не смог положить просьбу остановиться в ' + _rStop + ': ' + ((e && e.message) || e)); return false; }
+        const _t0 = Date.now ();
+        while (Date.now () - _t0 < 15000)
+        {
+            _rSleep (300);
+            if (!_rAlive (_pid)) { _rDropStop (); return true; }
+        }
+        _rDropStop ();
+        return false;
+    };
+    const _rRunHere = () =>
+    {
+        for (let _i = process.argv.length - 1; _i >= 2; _i--)
+            if (/^restart$/i.test (String (process.argv[_i]))) process.argv.splice (_i, 1);
+        _rDropReq (0);
+        _rDropStop ();
+        if (process.env.PANDAMIA_NO_SUPERVISOR === '1')
+        {
+            // присмотр отключён хозяином: запускаю бота ребёнком и жду его рядом (своих таймеров тут нет)
+            const _ch = require ('child_process').spawn (process.execPath, ['.'], { cwd: __dirname, stdio: 'inherit' });
+            for (const _sig of ['SIGINT', 'SIGTERM', 'SIGHUP'])
+                process.on (_sig, () => { try { _ch.kill (_sig); } catch (e) { } });
+            _ch.on ('error', _e => { _rSay ('не смог запустить бота: ' + ((_e && _e.message) || _e)); process.exit (1); });
+            _ch.on ('exit', _code => process.exit (typeof _code === 'number' ? _code : 0));
+            return;
+        }
+        try { require ('./supervisor.js'); }
+        catch (e) { _rSay ('супервизор не поднялся: ' + ((e && e.message) || e)); process.exit (1); }
+    };
+    const _rOldBot = _rBotPid ();
+    const _rSup = _rSupPid ();
+    if (_rSup)
+    {
+        try { _rWrite (_rReq, String (_rSup)); }
+        catch (e) { _rSay ('не смог записать просьбу о перезапуске в ' + _rReq + ': ' + ((e && e.message) || e)); process.exit (1); }
+        _rSay ('вижу няньку (pid ' + _rSup + ')' + (_rOldBot ? ' и бота (pid ' + _rOldBot + ')' : ', бота сейчас нет') +
+            ' -- прошу её перезапустить бота в её окне');
+        let _rGone = false;
+        const _rUntil = Date.now () + 20000;
+        while (Date.now () < _rUntil)
+        {
+            _rSleep (300);
+            const _nb = _rBotPid ();
+            if (_nb && _nb !== _rOldBot) { _rSay ('бот перезапущен в своём окне: новый pid ' + _nb); process.exit (0); }
+            if (_rPid (_rReq) !== _rSup)
+            {
+                if (_rOldBot && _rAlive (_rOldBot))
+                {
+                    _rSay ('нянька не стала перезапускать бота (он не ответил или перезапуск отменён) -- бот играет дальше');
+                    process.exit (1);
+                }
+                _rGone = true;
+                break;
+            }
+        }
+        if (_rGone)
+        {
+            // старый бот остановлен, просьба снята -- ждём, пока новый бот напишет свой замок
+            const _u2 = Date.now () + 25000;
+            while (Date.now () < _u2)
+            {
+                _rSleep (300);
+                const _nb = _rBotPid ();
+                if (_nb && _nb !== _rOldBot) { _rSay ('бот перезапущен в своём окне: новый pid ' + _nb); process.exit (0); }
+            }
+            _rSay ('просьба принята, но новый бот не появился за 25 с -- загляни в окно бота');
+            process.exit (1);
+        }
+        // старая нянька не ответила на просьбу (старая версия или зависла) -- перезапускаю сам
+        _rSay ('старая нянька (pid ' + _rSup + ') не ответила на просьбу -- перезапускаю сам');
+        _rDropReq (_rSup);
+        const _curBot = _rBotPid ();
+        if (_curBot)
+        {
+            _rSay ('прошу бота (pid ' + _curBot + ') сохранить очередь и выйти');
+            if (!_rAskStop (_curBot)) { _rSay ('бот не остановился за 15 с -- перезапуск отменён, бот играет дальше'); process.exit (1); }
+            _rSay ('бот остановился -- очередь и позиция сохранены');
+        }
+        const _u3 = Date.now () + 2000;
+        while (Date.now () < _u3 && _rAlive (_rSup)) _rSleep (200);
+        if (_rAlive (_rSup))
+        {
+            if (_rBotPid ()) { _rSay ('бот ещё работает -- няньку не трогаю, перезапуск отменён'); process.exit (1); }
+            _rSay ('старая нянька всё ещё держит замок (pid ' + _rSup + ') -- завершаю её (бот уже остановлен)');
+            try { process.kill (_rSup, 'SIGTERM'); } catch (e) { }
+            const _u4 = Date.now () + 3000;
+            while (Date.now () < _u4 && _rAlive (_rSup)) _rSleep (150);
+            if (_rAlive (_rSup)) { _rSay ('не смог завершить старую няньку (pid ' + _rSup + ') -- повтори restart'); process.exit (1); }
+        }
+        _rRunHere ();
+        return;
+    }
+    if (_rOldBot)
+    {
+        _rSay ('бот работает без няньки (pid ' + _rOldBot + ') -- прошу сохранить очередь и выйти');
+        if (!_rAskStop (_rOldBot)) { _rSay ('бот не остановился за 15 с -- перезапуск отменён, бот играет дальше'); process.exit (1); }
+        _rSay ('бот остановился -- очередь и позиция сохранены');
+    }
+    else
+        _rSay ('работающего бота нет -- запускаю заново');
+    _rRunHere ();
+    return;
+}
 const logMonthKey = t => t.getFullYear () + '-' + String (t.getMonth () + 1).padStart (2, '0');
 let $logMonthPath = '', $logKey = '', $logWarned = false;
 function logFilePath () { return $logMonthPath; }
@@ -839,7 +965,7 @@ const CONSOLE_HELP =
 [
     ['node .',                    'запустить бота и смотреть живой лог (Ctrl+C -- выйти); бот уже играет -- возьму его под присмотр, второго не поднимаю'],
     ['node . start',              'то же, что node . -- явно запустить бота и смотреть живой лог'],
-    ['node . restart',            'остановить работающего бота (очередь и позиция сохраняются) и сразу запустить его заново в этой консоли'],
+    ['node . restart',            'перезапустить бота (очередь и позиция сохраняются): под присмотром няньки она перезапустит его в своём окне (живой лог остаётся), без няньки -- остановит и запустит заново здесь'],
     ['node . stop',               'остановить работающего бота, сохранив очередь и позицию (то же, что Ctrl+C в окне бота, но из любой консоли)'],
     ['node . help',               'этот список'],
     ['node . keygen',             'напечатать новый ключ шифрования базы (для строки db_key)'],
@@ -980,7 +1106,7 @@ function $cliDone (_code)
     try { process.stdout.write (_line + '\n'); } catch (e) { }
     process.exit (_code);
 }
-if (!BOT_RUN && cliCmdName && cliCmdName !== 'restart')
+if (!BOT_RUN && cliCmdName)
 {
     const _sec = CLI_BUDGET_S[cliCmdName] || CLI_BUDGET_DEFAULT_S;
     const _watch = setTimeout (() =>
@@ -15096,61 +15222,6 @@ if (process.argv.slice (2).some (_a => /^stop$/i.test (_a)))
         $cliDone (_code);
     }) ();
 
-// v2.236: `node . restart` -- остановить работающего бота (очередь и позиция сохраняются) и
-// сразу запустить его заново в этой же консоли, как обычный `node .`.
-if (process.argv.slice (2).some (_a => /^restart$/i.test (_a)))
-    (async () =>
-    {
-        try
-        {
-            const _code = await stopCli ();
-            if (_code !== 0)
-            {
-                console.log ('[restart] прежний бот не остановился -- новый не запускаю (повтори или проверь окно бота)');
-                $cliDone (1);
-                return;
-            }
-            // Нянька выходит сразу за ботом; ждём, пока она отпустит свой замок, иначе новый запуск
-            // увидит старую няньку и выйдет ни с чем.
-            const _supFile = pathMod.join (LOG_DIR, 'supervisor.pid');
-            const _readSup = () =>
-            {
-                try { return parseInt (String (fsLog.readFileSync (_supFile, 'utf8')).replace (/\D+/g, ''), 10) || 0; }
-                catch (e) { return 0; }
-            };
-            const _t0 = Date.now ();
-            while (Date.now () - _t0 < 10000)
-            {
-                const _p = _readSup ();
-                if (!_p || !botPidAlive (_p)) break;
-                await new Promise (r => setTimeout (r, 200));
-            }
-            const _supLeft = _readSup ();
-            if (_supLeft && botPidAlive (_supLeft))
-            {
-                console.log ('[restart] прежняя нянька ещё жива (pid ' + _supLeft + ') -- подожди пару секунд и повтори restart');
-                $cliDone (1);
-                return;
-            }
-            console.log ('[restart] запускаю бота заново в этой консоли...');
-            const { spawn } = require ('child_process');
-            const _child = spawn (process.execPath, ['.'], { cwd: __dirname, stdio: 'inherit' });
-            // Ctrl+C в этом окне придёт и новому процессу; этот ждёт его выхода и только потом уходит.
-            for (const _sig of ['SIGINT', 'SIGTERM', 'SIGHUP'])
-                process.on (_sig, () => { try { _child.kill (_sig); } catch (e) { } });
-            _child.on ('error', e =>
-            {
-                console.log ('[restart] не смог запустить заново: ' + ((e && e.message) || e));
-                process.exit (1);
-            });
-            _child.on ('exit', code => process.exit (typeof code === 'number' ? code : 0));
-        }
-        catch (e)
-        {
-            console.log ('[restart] ошибка: ' + ((e && e.message) || e));
-            $cliDone (1);
-        }
-    }) ();
 
 async function createTrackStream (track, seekSec = 0, seekMode = 'sections', partLoose = false)
 {
