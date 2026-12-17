@@ -5533,8 +5533,9 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
         let temp_category = SERVERS[server].temp_category || '';
         if (temp_lobby && newState.channelId === temp_lobby)
             await tempCreateFor (server, newState.member).catch (console.error);
-        if (oldState.channelId && (oldState.channelId === temp_lobby ||
-            (oldState.channel && oldState.channel.parentId === temp_category)))
+        if (oldState.channelId && (temp_lobby || temp_category) && (oldState.channelId === temp_lobby ||
+            (oldState.channel &&
+             (oldState.channel.parentId || null) === tempParentOf (server, client.guilds.cache.get (server)))))
             await tempSweep (server).catch (console.error);
         if (newState.channel === null && newState.channelId)
         {
@@ -6939,14 +6940,26 @@ async function sweepNicks (server)
 // v2.224: личный temp-канал -- только тот, где у человека ЛИЧНО ManageChannels (он владелец).
 // Раньше подходила любая запись прав: ограничение (деф) в чужой temp-комнате принималось за
 // свою, и бот возвращал человека в комнату, из которой его только что выкинули.
+// v2.228: temp_category можно не задавать -- тогда комната живёт в категории лобби (или без
+// категории, если лобби вне категории). Функция возвращает id этой категории или null.
+function tempParentOf (server, guild)
+{
+    const s = SERVERS[server] || {};
+    if (s.temp_category) return s.temp_category;
+    const lobby = s.temp_lobby && guild && guild.channels && guild.channels.cache
+        ? guild.channels.cache.get (s.temp_lobby) : null;
+    return (lobby && lobby.parentId) || null;
+}
+
 function tempOwnerChannel (guild, catId, uid)
 {
-    if (!guild || !guild.channels || !guild.channels.cache || !catId || !uid) return null;
+    if (!guild || !guild.channels || !guild.channels.cache || !uid) return null;
+    const want = catId || null;
     const list = typeof guild.channels.cache.values === 'function'
         ? [...guild.channels.cache.values ()] : [];
     return list.find
     (
-        c => c.parentId === catId &&
+        c => (c.parentId || null) === want &&
              c.type === ChannelType.GuildVoice &&
              hasPersonalManageChannel (c, uid)
     ) || null;
@@ -6958,9 +6971,9 @@ var $tempCreateBusy = {};
 async function tempCreateFor (server, member)
 {
     const guild = client.guilds.cache.get (server);
-    const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
-    if (!guild || !catId) return;
+    if (!guild || !lobbyId) return;
+    const catId = tempParentOf (server, guild);
     const lockKey = server + ':' + (member && member.id);
     if ($tempCreateBusy[lockKey]) return $tempCreateBusy[lockKey];
     const job = tempCreateForNow (server, guild, catId, lobbyId, member)
@@ -6991,7 +7004,7 @@ async function tempCreateForNow (server, guild, catId, lobbyId, member)
         {
             name: name,
             type: ChannelType.GuildVoice,
-            parent: catId,
+            parent: catId || undefined,
             permissionOverwrites:
             [
                 {
@@ -7033,6 +7046,10 @@ async function tempSweep (server)
     const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild) return;
+    // v2.228: без temp_category категория берётся у лобби; если лобби нет в кэше, уборку не делаем
+    if (!catId && lobbyId && !guild.channels.cache.get (lobbyId)) return;
+    const featureOn = !!(catId || lobbyId);
+    const wantParent = tempParentOf (server, guild);
     const kv = $db[server] && $db[server]['tempRooms'];
     if (!kv || typeof kv.iterator !== 'function') return;
     let rows = [];
@@ -7044,9 +7061,10 @@ async function tempSweep (server)
     for (let [id, rec] of rows)
     {
         const ch = guild.channels.cache.get (id);
-        // Записи без комнаты (удалена вручную) и записи, чья комната уже не в temp_category
+        // Записи без комнаты (удалена вручную) и записи, чья комната уже не в категории temp-комнат
         // (категорию сменили или выключили), убираются: иначе они копились бы в базе вечно.
-        if (!ch || !catId || ch.parentId !== catId || ch.type !== ChannelType.GuildVoice || ch.id === lobbyId)
+        if (!ch || !featureOn || (ch.parentId || null) !== wantParent ||
+            ch.type !== ChannelType.GuildVoice || ch.id === lobbyId)
         {
             await db (server, 'tempRooms', id, null).catch (() => {});
             continue;
@@ -7198,9 +7216,11 @@ function configSanityIssues ()
         if (idOk (s.welcome_public_message) && !idOk (s.welcome_public_channel))
             out.push ('сервер ' + nm + ': welcome_public_message задан, а welcome_public_channel пуст -- ' +
                 'ссылка на сообщение потеряется (укажи и канал, или очисти message)');
-        if (idOk (s.temp_lobby) && !idOk (s.temp_category))
-            out.push ('сервер ' + nm + ': temp_lobby задан, а temp_category пуст/неверен -- ' +
-                'личные каналы (@ник) создаваться не будут');
+        // v2.228: пустой temp_category -- это не ошибка: комната создаётся в категории лобби;
+        // тревожим только при неверном (не id) значении.
+        if (idOk (s.temp_lobby) && has (s.temp_category) && !idOk (s.temp_category))
+            out.push ('сервер ' + nm + ': temp_category не id категории -- ' +
+                'личные каналы (@ник) будут создаваться в категории лобби (или без категории)');
         if (idOk (s.pipe_channel_source) && !idOk (s.pipe_channel_target))
             out.push ('сервер ' + nm + ': pipe_channel_source задан, а pipe_channel_target пуст -- ' +
                 'пересылать некуда, мост ничего не делает');
@@ -10403,6 +10423,32 @@ async function runSelfTest ()
                             await tempSweep (SRV);
                             selfCheck ('temp: без temp_category запись убирается, канал не удаляется',
                                 own2.deleted === 0 && !rowsMap.has ('own3'));
+                            // v2.228: без temp_category комната живёт в категории лобби (или без категории)
+                            const lobbyCh = { id: 'lob1', parentId: 'catL', type: ChannelType.GuildVoice, name: 'Лобби' };
+                            const guildL = { channels: { cache: new Map ([['lob1', lobbyCh]]) } };
+                            SERVERS[SRV] = Object.assign ({}, prevCfg, { temp_category: '', temp_lobby: 'lob1' });
+                            selfCheck ('temp: без temp_category категория берётся у лобби',
+                                tempParentOf (SRV, guildL) === 'catL');
+                            const noCat = Object.assign (chan ('u1', perm ('ManageChannels')),
+                                { id: 'r0', parentId: null, type: ChannelType.GuildVoice });
+                            selfCheck ('temp: лобби без категории -- своя комната без категории находится',
+                                tempParentOf (SRV, { channels: { cache: new Map ([['lob1', { id: 'lob1', parentId: null }]]) } }) === null &&
+                                tempOwnerChannel ({ channels: { cache: new Map ([['r0', noCat]]) } }, null, 'u1') === noCat);
+                            const rows2 = new Map ([['rOwn', { at: 1, owner: 'u1' }]]);
+                            const kv2 = {
+                                iterator: async function* () { for (const kv of [...rows2.entries ()]) yield kv; },
+                                delete: async id => { rows2.delete (id); },
+                                set: async (id, v) => { rows2.set (id, v); },
+                            };
+                            $db[SRV] = { tempRooms: kv2 };
+                            const rOwn = mkCh ('rOwn', '@свой2'); rOwn.parentId = 'catL';
+                            const rForeign = mkCh ('rForeign', 'чужой2'); rForeign.parentId = 'catL';
+                            const fakeGuild3 = { channels: { cache: new Map ([['lob1', lobbyCh], ['rOwn', rOwn], ['rForeign', rForeign]]) },
+                                voiceStates: { cache: new Map () } };
+                            client.guilds.cache.set (SRV, fakeGuild3);
+                            await tempSweep (SRV);
+                            selfCheck ('temp: без temp_category уборка удаляет свою комнату в категории лобби, чужую не трогает',
+                                rOwn.deleted === 1 && rForeign.deleted === 0 && !rows2.has ('rOwn'));
                         }
                         finally
                         {
