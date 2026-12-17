@@ -7207,22 +7207,16 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
         ? (guild.channels.cache.get (String (parentId)) ||
             await guild.channels.fetch (String (parentId)).catch (() => null))
         : null;
+    if (parentId && !parentCh)
+        console.error ('[room] категория ' + parentId + ' не найдена -- комната создаётся без её прав');
     const overwrites = [];
-    if (parentCh && parentCh.permissionOverwrites && parentCh.permissionOverwrites.cache)
+    if (parentCh && parentCh.permissionOverwrites)
         for (const ow of parentCh.permissionOverwrites.cache.values ())
-            overwrites.push
-            (
-                {
-                    id: ow.id,
-                    type: ow.type,
-                    allow: ow.allow ? ow.allow.bitfield : 0n,
-                    deny: ow.deny ? ow.deny.bitfield : 0n,
-                }
-            );
-    const ownOw = overwrites.find (o => String (o.id) === String (member.id) && Number (o.type) === 1);
+            overwrites.push ({ id: ow.id, type: ow.type, allow: ow.allow.bitfield, deny: ow.deny.bitfield });
     const allowBits = roomAllow.reduce ((m, f) => m | BigInt (f), 0n);
-    if (ownOw) ownOw.allow = BigInt (ownOw.allow) | allowBits;
-    else overwrites.push ({ id: member.id, type: 1, allow: allowBits });
+    const ownOw = overwrites.find (o => String (o.id) === String (member.id) && o.type === 1);
+    if (ownOw) ownOw.allow = ownOw.allow | allowBits;
+    else overwrites.push ({ id: member.id, type: 1, allow: allowBits, deny: 0n });
     let created = await guild.channels.create
     (
         {
