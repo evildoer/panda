@@ -838,7 +838,7 @@ const CONSOLE_HELP =
     ['node . keygen',             'напечатать новый ключ шифрования базы (для строки db_key)'],
     ['node . dump [id]',          'посмотреть базу глазами (только чтение, бот не запускается)'],
     ['node . net',                'разбор сети: сколько знаем имён и адресов, кто отвечает, что подписано, что давно'],
-    ['node . selftest',           'самопроверка сетевых книг на синтетике (база не трогается, бот не запускается): писатель, чистка, сокращение'],
+    ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца и ключ'],
     ['node . config',             'чем бот РЕАЛЬНО работает: все ключи, их значения и откуда взяты (бот не запускается)'],
     ['node . files',              'что за каждый файл в папке и что можно удалять'],
     ['node . cache [--clear]',    'кэш музыки: что скачано, сколько занимает, чего ещё не хватает в запасе по очереди, что удалять (--clear -- стереть всё)'],
@@ -10061,6 +10061,96 @@ async function runSelfTest ()
         const goneBook = dnsFieldsMigrate (m), goneNames = ipNamesFieldsMigrate (mm);
         selfCheck ('миграция убрала old/firstAt', goneBook === 3 && !('old' in m.a) && !('old' in m.a.ips[0]) && !('firstAt' in m.a.ips[0]), goneBook);
         selfCheck ('миграция обратной таблицы убрала old', goneNames === 1 && !('old' in mm['1.1.1.1']), goneNames);
+
+        // v2.220: права владельца и ключ -- те же функции, что в бою: роль для управления,
+        // набор прав при личном ManageChannels, кто считается владельцем, ключ в нике.
+        {
+            const SRV = '__selftest_srv__';
+            const prevSrv = SERVERS[SRV];
+            const setSrv = s => { SERVERS[SRV] = Object.assign ({ name: 'selftest', allow: false }, s); };
+            const withRole = { roles: { cache: new Map ([['role1', {}]]) } };
+            const noRole = { roles: { cache: new Map ([['everyone', {}]]) } };
+            const perm = (...names) => new PermissionsBitField (names.map (n => PermissionsBitField.Flags[n]));
+            const chan = (uid, allow, type = 1) =>
+                ({ permissionOverwrites: { cache: new Map ([[uid, { type, allow }]]) } });
+            try
+            {
+                setSrv ({ role_for_manage: 'role1', role_for_manage_toggle: true });
+                selfCheck ('владелец: роль для управления есть -- доп. права да', roleForManageExtra (SRV, withRole) === true);
+                selfCheck ('владелец: роли для управления нет -- доп. прав нет', roleForManageExtra (SRV, noRole) === false);
+                selfCheck ('владелец: участник без ролей в кэше -- не считается с ролью',
+                    roleForManageExtra (SRV, { roles: { cache: new Map () } }) === false);
+                setSrv ({ role_for_manage: '', role_for_manage_toggle: true });
+                selfCheck ('владелец: роль не задана -- доп. прав нет', roleForManageExtra (SRV, withRole) === false);
+                setSrv ({ role_for_manage_toggle: false });
+                selfCheck ('владелец: ограничение выключено -- доп. права всем', roleForManageExtra (SRV, noRole) === true);
+                setSrv ({ role_for_manage: 'role1', role_for_manage_toggle: true });
+                {
+                    const b = ownerBundleOf (SRV, noRole);
+                    selfCheck ('владелец: набор без роли -- мут и глухота, без Speak',
+                        b.MuteMembers === true && b.DeafenMembers === true && !b.ManageRoles && !b.MoveMembers && !b.Speak, b);
+                }
+                {
+                    const b = ownerBundleOf (SRV, withRole);
+                    selfCheck ('владелец: набор с ролью -- ещё роли и перенос, без Speak',
+                        b.MuteMembers === true && b.DeafenMembers === true && b.ManageRoles === true && b.MoveMembers === true && !b.Speak, b);
+                }
+                setSrv ({ role_for_manage_toggle: false });
+                {
+                    const b = ownerBundleOf (SRV, noRole);
+                    selfCheck ('владелец: набор без ограничения -- все четыре, без Speak',
+                        b.MuteMembers === true && b.DeafenMembers === true && b.ManageRoles === true && b.MoveMembers === true && !b.Speak, b);
+                }
+                setSrv ({ role_for_manage: 'role1', role_for_manage_toggle: true });
+                const chManage = chan ('u1', perm ('ManageChannels'));
+                const pNo = ownerBundlePatch (SRV, chManage, 'u1', noRole);
+                selfCheck ('владелец: при личном ManageChannels патч даёт мут и глухоту',
+                    !!pNo && pNo.MuteMembers === true && pNo.DeafenMembers === true && !pNo.ManageRoles && !pNo.Speak, pNo);
+                const pYes = ownerBundlePatch (SRV, chManage, 'u1', withRole);
+                selfCheck ('владелец: с ролью патч даёт ещё роли и перенос',
+                    !!pYes && pYes.ManageRoles === true && pYes.MoveMembers === true && !pYes.Speak, pYes);
+                const chDone = chan ('u1', perm ('ManageChannels', 'MuteMembers', 'DeafenMembers'));
+                selfCheck ('владелец: всё уже выдано -- патч не нужен', ownerBundlePatch (SRV, chDone, 'u1', noRole) === null);
+                selfCheck ('владелец: без личного ManageChannels патча нет',
+                    ownerBundlePatch (SRV, chan ('u1', perm ('ManageRoles')), 'u1', withRole) === null);
+                selfCheck ('владелец: ManageChannels от роли -- не владелец и патча нет',
+                    ownerBundlePatch (SRV, chan ('u1', perm ('ManageChannels'), 0), 'u1', noRole) === null);
+                selfCheck ('владелец: любое из пяти личных прав -- владелец',
+                    OWNER_RIGHTS.every (f => hasOwnerRights (new PermissionsBitField (f)) === true));
+                selfCheck ('владелец: Speak и Connect владельцем не делают', hasOwnerRights (perm ('Speak', 'Connect')) === false);
+                const isOwner = ow => !!ow && ow.type === 1 && hasOwnerRights (ow.allow);
+                selfCheck ('ключ: личное право в комнате -- владелец, право от роли -- нет',
+                    isOwner (chan ('u1', perm ('ManageRoles')).permissionOverwrites.cache.get ('u1')) === true &&
+                    isOwner (chan ('u1', perm ('ManageRoles'), 0).permissionOverwrites.cache.get ('u1')) === false);
+                setSrv ({ tag_add: true });
+                selfCheck ('ключ: по умолчанию 🔑 и включён явным true',
+                    tagOf (SRV) === TAG_DEFAULT && tagEnabled (SRV) === true);
+                selfCheck ('ключ: ставится спереди, снимается и не двоится',
+                    nickWithTag (SRV, 'Вася') === TAG_DEFAULT + 'Вася' &&
+                    nickWithoutTag (SRV, TAG_DEFAULT + 'Вася') === 'Вася' &&
+                    nickHasTag (SRV, TAG_DEFAULT + 'Вася') === true &&
+                    nickHasTag (SRV, 'Вася') === false &&
+                    nickWithTag (SRV, nickWithoutTag (SRV, TAG_DEFAULT + TAG_DEFAULT + 'Вася')) === TAG_DEFAULT + 'Вася');
+                setSrv ({ tag_add: false, tag: '★' });
+                selfCheck ('ключ: выключен -- не ставится, свой символ понимается',
+                    tagEnabled (SRV) === false && nickHasTag (SRV, '★Вася') === true && nickWithTag (SRV, 'Вася') === '★Вася');
+                setSrv ({ tag_add: true, tag: '★' });
+                {
+                    const long = nickWithTag (SRV, 'я'.repeat (50));
+                    selfCheck ('ключ: длинный ник режется до 32, ключ остаётся впереди',
+                        [...long].length === NICK_MAX && nickHasTag (SRV, long) === true, [...long].length);
+                }
+                selfCheck ('ключ: свой символ снимается и не двоится',
+                    nickWithoutTag (SRV, '★Вася') === 'Вася' &&
+                    nickWithTag (SRV, nickWithoutTag (SRV, '★★Вася')) === '★Вася' &&
+                    nickWithoutTag (SRV, nickWithTag (SRV, 'Вася')) === 'Вася');
+            }
+            catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
+            finally
+            {
+                if (prevSrv === undefined) delete SERVERS[SRV]; else SERVERS[SRV] = prevSrv;
+            }
+        }
     }
     catch (e) { selfTestFail++; console.log ('  СБОЙ исключение: ' + oneLine ((e && e.message) || e)); }
     finally
