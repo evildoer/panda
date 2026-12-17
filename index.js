@@ -10317,6 +10317,26 @@ async function runSelfTest ()
                             tempOwnerChannel (fakeG, 'cat1', 'u1') === own);
                     }
                 }
+                {
+                    // v2.225: проверка, что пометка своей правки прав канала не даёт боту снять только что
+                    // поставленный деф (как было с мутом в v2.213) -- пометка точная по праву.
+                    const noPerm = new PermissionsBitField ();
+                    const denyConn = new PermissionsBitField ([PermissionsBitField.Flags.Connect]);
+                    const vchOld = { id: 'vch1', permissionOverwrites: { cache: new Map () } };
+                    const vchNew = { id: 'vch1', permissionOverwrites: { cache: new Map ([['u1', { type: 1, allow: noPerm, deny: denyConn }]]) } };
+                    voiceRoomSelfMark (vchNew, 'u1', 'Connect', true);
+                    selfCheck ('деф: своя правка Connect узнаётся по праву и значению',
+                        voiceRoomSelfIs (vchNew, 'u1', 'Connect', true) === true &&
+                        voiceRoomSelfIs (vchNew, 'u1', 'Speak', false) === false &&
+                        voiceRoomSelfIs (vchNew, 'u1', 'Connect', false) === false);
+                    voiceRoomSelfMark (vchNew, 'u1', 'Connect', true);   // проверка выше со значением false снимает пометку -- ставим заново
+                    let deafSet = false;
+                    const vsFake = { id: 'u1', channelId: 'vch1', serverDeaf: false, serverMute: false,
+                        setDeaf: async v => { deafSet = v; }, member: { id: 'u1', user: { bot: false } } };
+                    const gFake = { id: 'gselftest', voiceStates: { cache: new Map ([['u1', vsFake]]) }, members: { cache: new Map () } };
+                    await voiceRoomRightsEdit (gFake, vchOld, vchNew);
+                    selfCheck ('деф: своя правка Connect в правах канала не снимает серверный деф', deafSet === false && vsFake.serverDeaf === false);
+                }
                 selfCheck ('владелец: любое из пяти личных прав -- владелец',
                     OWNER_RIGHTS.every (f => hasOwnerRights (new PermissionsBitField (f)) === true));
                 selfCheck ('владелец: Speak и Connect владельцем не делают', hasOwnerRights (perm ('Speak', 'Connect')) === false);
