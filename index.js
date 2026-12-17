@@ -4352,6 +4352,22 @@ function roleForManageExtra (server, member)
     return !!(role && member && member.roles && member.roles.cache.has (String (role)));
 }
 
+// v2.220: у частичного участника (есть только id) ролей в кэше нет -- по пустому кэшу судить
+// о роли role_for_manage нельзя. Запрашиваю участника у Discord, чтобы роль не потерялась
+// ни при выдаче прав владельца, ни при личном temp-канале, ни при проверке ключа.
+async function memberWithRoles (server, guild, member)
+{
+    if (roleForManageAll (server)) return member;
+    const role = SERVERS[server] ? SERVERS[server].role_for_manage : '';
+    if (!role) return member;
+    const cache = member && member.roles && member.roles.cache;
+    if (member && !member.partial && cache && typeof cache.size === 'number' && cache.size > 0) return member;
+    const id = member && member.id ? member.id : (member && member.user ? member.user.id : '');
+    if (!guild || !id) return member;
+    const fresh = await guild.members.fetch ({ user: id, force: true }).catch (() => null);
+    return fresh && fresh.roles && fresh.roles.cache ? fresh : member;
+}
+
 // v2.210 -- channel_rights_dm_toggle: true (по умолчанию) -- при ручной правке прав канала
 // человеку уходит ЛС, как было; false -- ЛС не отправляется (журнал и живой лог остаются).
 function channelRightsDmOn (server)
@@ -4540,6 +4556,7 @@ var bitrate = 64;
                 let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
+                    owner = await memberWithRoles (server, newChannel.guild, owner);
                     const patch = ownerBundlePatch (server, newChannel, id, owner);
                     const applied = patch
                         ? newChannel.permissionOverwrites.edit (id, patch)
@@ -4625,6 +4642,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
             let all = new Map([...newChannel.members, ...owners, ...oldOwners]);
             for (let [id, member] of all)
             {
+                member = await memberWithRoles (server, guild, member);
                 if (owners.has (id))
                 {
                     const freshOwner = !oldOwners.has (id);
@@ -6785,8 +6803,9 @@ async function sweepNicks (server)
             if (!channel) continue;
             const ow = channel.permissionOverwrites.cache.get (vs.id);
             const hasRights = hasOwnerRights (ow && ow.allow);
-            const base = vs.member || guild.members.cache.get (vs.id);
+            let base = vs.member || guild.members.cache.get (vs.id);
             if (!base || base.user.bot) continue;
+            base = await memberWithRoles (server, guild, base);
             checked++;
             const wantTag = hasRights && !isStaff (server, base);
             const known = $nickSet[server] ? $nickSet[server].get (vs.id) : undefined;
@@ -6823,6 +6842,7 @@ async function tempCreateFor (server, member)
     const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !catId) return;
+    member = await memberWithRoles (server, guild, member);
     let exists = guild.channels.cache.find
     (
         c => c.parentId === catId &&
