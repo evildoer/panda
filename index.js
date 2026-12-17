@@ -1925,7 +1925,7 @@ const STARTUP_DM_TEXT =
     'Если в канале никого, музыка встаёт на паузу и продолжается, когда кто-то зашёл: бот помнит и трек, и место в нём -- перезапуск и обрыв связи их не сбрасывают.\n' +
     '\n' +
     '🔑 **Свой голосовой канал**\n' +
-    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет мут и глухоту, а управление ролями и перенос участников -- если человеку выдана роль для управления (role_for_manage) или эта роль не ограничена настройкой сервера; «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца.\n' +
+    'Владелец канала -- только тот, кому в этом канале лично дано одно из прав: управлять каналом, ролями, мутом, глухотой или переносить участников (ManageChannels, ManageRoles, MuteMembers, DeafenMembers, MoveMembers). Права от ролей и @everyone владельцем не считаются и ключ не дают. Кому лично дали ManageChannels (управление каналом), бот сам добавляет мут и глухоту, а управление ролями и перенос участников -- если человеку выдана роль для управления (role_for_manage) или это ограничение выключено настройкой сервера (role_for_manage_toggle); «Говорить» он не трогает. Владелец получает ключ в ник (по умолчанию 🔑), кроме админов и модеров. Личный канал (temp) сразу даёт тебе права владельца по тому же правилу.\n' +
     '\n' +
     '🛡️ **Что бот делает сам**\n' +
     '• мут и глухота действуют только в том канале, где выданы: в других говорить можно, а вернёшься -- ограничение на месте\n' +
@@ -6835,6 +6835,12 @@ async function tempCreateFor (server, member)
     }
     let name = '@' + (member.nickname || member.user.username);
     const tempBundle = ownerBundleOf (server, member);
+    const tempAllow =
+    [
+        PermissionsBitField.Flags.ManageChannels,
+        ...Object.keys (tempBundle).map (key => PermissionsBitField.Flags[key]),
+        PermissionsBitField.Flags.Stream,
+    ];
     let created = await guild.channels.create
     (
         {
@@ -6845,15 +6851,7 @@ async function tempCreateFor (server, member)
             [
                 {
                     id: member.id,
-                    allow:
-                    [
-                        PermissionsBitField.Flags.ManageChannels,
-                        ...(tempBundle.ManageRoles ? [PermissionsBitField.Flags.ManageRoles] : []),
-                        ...(tempBundle.MoveMembers ? [PermissionsBitField.Flags.MoveMembers] : []),
-                        PermissionsBitField.Flags.MuteMembers,
-                        PermissionsBitField.Flags.DeafenMembers,
-                        PermissionsBitField.Flags.Stream,
-                    ],
+                    allow: tempAllow,
                 },
             ],
         }
