@@ -5531,12 +5531,15 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
             await catchUpOwnerRights (server, newState.member, newState.channel).catch (console.error);
         let temp_lobby = SERVERS[server].temp_lobby || '';
         let temp_category = SERVERS[server].temp_category || '';
-        if (temp_lobby && newState.channelId === temp_lobby)
-            await tempCreateFor (server, newState.member).catch (console.error);
+        // v2.229: сперва убираем опустевшие свои комнаты, потом создаём комнату для лобби. Раньше
+        // было наоборот: войдя в лобби после дефа, бот находил старую (ещё не удалённую) комнату,
+        // возвращал в неё человека, а уборка тут же её удаляла -- новой комнаты не оставалось.
         if (oldState.channelId && (temp_lobby || temp_category) && (oldState.channelId === temp_lobby ||
             (oldState.channel &&
              (oldState.channel.parentId || null) === tempParentOf (server, client.guilds.cache.get (server)))))
             await tempSweep (server).catch (console.error);
+        if (temp_lobby && newState.channelId === temp_lobby)
+            await tempCreateFor (server, newState.member).catch (console.error);
         if (newState.channel === null && newState.channelId)
         {
             if (newState.serverMute)
@@ -6984,6 +6987,9 @@ async function tempCreateFor (server, member)
 async function tempCreateForNow (server, guild, catId, lobbyId, member)
 {
     member = await memberWithRoles (server, guild, member);
+    // v2.229: сперва убираем опустевшую старую комнату (если она без людей), чтобы после дефа
+    // человек получил новую комнату с чистыми правами, а не вернулся в прежнюю.
+    await tempSweep (server);
     let exists = tempOwnerChannel (guild, catId, member.id);
     if (exists)
     {
@@ -7076,6 +7082,9 @@ async function tempSweep (server)
         await ch.delete ('PANDAMIA: pustoy lichny kanal')
             .then (async () =>
             {
+                // v2.229: сразу убираем из кэша, не ждя события удаления от Discord: иначе
+                // tempCreateFor ещё увидит старую комнату и не создаст новую.
+                if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
                 console.log ('[' + (d()) + '] [temp] удалил пустой ' + ch.name);
                 await db (server, 'tempRooms', id, null).catch (() => {});
             })
@@ -10400,7 +10409,8 @@ async function runSelfTest ()
                         {
                             await tempSweep (SRV);
                             selfCheck ('temp: уборка удаляет свою пустую комнату',
-                                own1.deleted === 1 && !rowsMap.has ('own1'), [...rowsMap.keys ()]);
+                                own1.deleted === 1 && !rowsMap.has ('own1') &&
+                                !fakeGuild.channels.cache.has ('own1'), [...rowsMap.keys ()]);
                             selfCheck ('temp: уборка не трогает чужой пустой канал в категории', foreign1.deleted === 0);
                             selfCheck ('temp: уборка не трогает свою комнату, где сидят',
                                 busyOwn.deleted === 0 && rowsMap.has ('own2'));
