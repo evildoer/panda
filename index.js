@@ -385,6 +385,11 @@ const
 = CONFIG_RAW;
 const space = ' ';
 
+// v2.236: `node . start` -- явный запуск, то же, что `node .`. Аргумент убираю, чтобы дальше
+// всё шло обычным путём (в том числе и у супервизора, который поднимает бота без лишних слов).
+if (process.argv.slice (2).length === 1 && /^start$/i.test (String (process.argv[2]).trim ()))
+    process.argv.splice (2, 1);
+
 const BOT_RUN = process.argv.slice (2).length === 0;
 const SUPERVISED = BOT_RUN && process.env.PANDAMIA_SUPERVISOR === '1';   // нас запустил supervisor.js: он поднимет после падения
 // v2.186 -- нянька говорит, что поднимает нас после сбоя. Тогда стартовую инструкцию в личку не шлю: это не
@@ -829,10 +834,12 @@ const DB_ENC_PREFIX = 'enc1:';
 const DB_ENC_SALT = 'pandamia-db-v1';
 const DB_ENC_HEX = /^[0-9a-fA-F]{64}$/;
 
-const CONSOLE_CMDS = ['help', 'config', 'keygen', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'unkey', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'obhod', 'stop'];
+const CONSOLE_CMDS = ['help', 'config', 'keygen', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'unkey', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'obhod', 'stop', 'start', 'restart'];
 const CONSOLE_HELP =
 [
     ['node .',                    'запустить бота и смотреть живой лог (Ctrl+C -- выйти); бот уже играет -- возьму его под присмотр, второго не поднимаю'],
+    ['node . start',              'то же, что node . -- явно запустить бота и смотреть живой лог'],
+    ['node . restart',            'остановить работающего бота (очередь и позиция сохраняются) и сразу запустить его заново в этой консоли'],
     ['node . stop',               'остановить работающего бота, сохранив очередь и позицию (то же, что Ctrl+C в окне бота, но из любой консоли)'],
     ['node . help',               'этот список'],
     ['node . keygen',             'напечатать новый ключ шифрования базы (для строки db_key)'],
@@ -973,7 +980,7 @@ function $cliDone (_code)
     try { process.stdout.write (_line + '\n'); } catch (e) { }
     process.exit (_code);
 }
-if (!BOT_RUN && cliCmdName)
+if (!BOT_RUN && cliCmdName && cliCmdName !== 'restart')
 {
     const _sec = CLI_BUDGET_S[cliCmdName] || CLI_BUDGET_DEFAULT_S;
     const _watch = setTimeout (() =>
@@ -3020,7 +3027,7 @@ function dbBackupTick ()
             (_res.gone.length ? ', старых копий убрал ' + _res.gone.length + ' (держу ' + BACKUP_KEEP + ')' : ''));
     }
 }
-if (BACKUP_EVERY_MINUTES > 0)
+if (BOT_RUN && BACKUP_EVERY_MINUTES > 0)
 {
     console.log ('[' + new Date ().toLocaleString () + '] [db] плановые копии базы: каждые ' +
         BACKUP_EVERY_MINUTES + ' мин, пока бот работает (backup_minutes; 0 -- только при старте и вручную) -- ' +
@@ -5994,14 +6001,14 @@ async function sweepBanHistory (server)
             plural (keys.length, 'запись', 'записи', 'записей') + ' -- событий в них уже не было, активные наказания не тронуты');
 }
 
-async function namesFor (ids)
+async function namesFor (server, ids)
 {
     const map = new Map ();
     for (const id of [...new Set (ids)].slice (0, 40))
     {
         let user = client.users.cache.get (id);
         if (!user) user = await client.users.fetch (id).catch (() => null);
-        map.set (id, user ? user.username : id);
+        map.set (id, user ? memberNameOf (server, id, user) : id);
     }
     return map;
 }
@@ -6011,7 +6018,7 @@ async function bansOverview (server)
     const { active, expired } = await storedBans (server);
     const bans = await guildBans (server);
     const hist = await bansHistory (server);
-    const names = await namesFor ([...active.map (a => a.id), ...hist.map (h => h.id)]);
+    const names = await namesFor (server, [...active.map (a => a.id), ...hist.map (h => h.id)]);
     const leaveBan = flagOn (server, 'onLeaveBanRealy') && (SERVERS[server].onLeaveBanTimeout || 0) > 0;
     const rows = active.map (a =>
     ({
@@ -6251,7 +6258,7 @@ async function sweepExpiredBans (server)
                         ' -- запись убрал, чтобы не спамить каждый тик; разбань вручную, если бан есть');
                 }
                 else
-                    console.error ('[sweepExpiredBans] ' + id + ': не смог снять бан (' + e.message + ') -- запись оставлена, попробую в следующем тике');
+                    console.error ('[sweepExpiredBans] ' + memberNameOf (server, id, null) + ': не смог снять бан (' + e.message + ') -- запись оставлена, попробую в следующем тике');
             }
         }
     }
@@ -13444,7 +13451,7 @@ async function ytdlpPlannedCheck (why)
     console.log ('[' + (d()) + '] [music] yt-dlp: плановая проверка (' + why + ') -- ' + ver + aged +
         ', порог ' + YTDLP_UPDATE_DAYS + ': пока свежая, не трогаю (следующая через сутки)');
 }
-if (YTDLP_UPDATE_DAYS)
+if (BOT_RUN && YTDLP_UPDATE_DAYS)
     setInterval (() => { ytdlpPlannedCheck ('по таймеру').catch (() => { }); }, 60 * 60 * 1000).unref ();
 
 async function ytdlpCli (args)
@@ -15087,6 +15094,62 @@ if (process.argv.slice (2).some (_a => /^stop$/i.test (_a)))
         try { _code = await stopCli (); }
         catch (e) { console.log ('[stop] ошибка: ' + ((e && e.message) || e)); }
         $cliDone (_code);
+    }) ();
+
+// v2.236: `node . restart` -- остановить работающего бота (очередь и позиция сохраняются) и
+// сразу запустить его заново в этой же консоли, как обычный `node .`.
+if (process.argv.slice (2).some (_a => /^restart$/i.test (_a)))
+    (async () =>
+    {
+        try
+        {
+            const _code = await stopCli ();
+            if (_code !== 0)
+            {
+                console.log ('[restart] прежний бот не остановился -- новый не запускаю (повтори или проверь окно бота)');
+                $cliDone (1);
+                return;
+            }
+            // Нянька выходит сразу за ботом; ждём, пока она отпустит свой замок, иначе новый запуск
+            // увидит старую няньку и выйдет ни с чем.
+            const _supFile = pathMod.join (LOG_DIR, 'supervisor.pid');
+            const _readSup = () =>
+            {
+                try { return parseInt (String (fsLog.readFileSync (_supFile, 'utf8')).replace (/\D+/g, ''), 10) || 0; }
+                catch (e) { return 0; }
+            };
+            const _t0 = Date.now ();
+            while (Date.now () - _t0 < 10000)
+            {
+                const _p = _readSup ();
+                if (!_p || !botPidAlive (_p)) break;
+                await new Promise (r => setTimeout (r, 200));
+            }
+            const _supLeft = _readSup ();
+            if (_supLeft && botPidAlive (_supLeft))
+            {
+                console.log ('[restart] прежняя нянька ещё жива (pid ' + _supLeft + ') -- подожди пару секунд и повтори restart');
+                $cliDone (1);
+                return;
+            }
+            console.log ('[restart] запускаю бота заново в этой консоли...');
+            const { spawn } = require ('child_process');
+            const _child = spawn (process.execPath, ['.'], { cwd: __dirname, stdio: 'inherit' });
+            // Ctrl+C в этом окне придёт и новому процессу; этот ждёт его выхода и только потом уходит.
+            for (const _sig of ['SIGINT', 'SIGTERM', 'SIGHUP'])
+                process.on (_sig, () => { try { _child.kill (_sig); } catch (e) { } });
+            _child.on ('error', e =>
+            {
+                console.log ('[restart] не смог запустить заново: ' + ((e && e.message) || e));
+                process.exit (1);
+            });
+            _child.on ('exit', code => process.exit (typeof code === 'number' ? code : 0));
+        }
+        catch (e)
+        {
+            console.log ('[restart] ошибка: ' + ((e && e.message) || e));
+            $cliDone (1);
+        }
     }) ();
 
 async function createTrackStream (track, seekSec = 0, seekMode = 'sections', partLoose = false)
