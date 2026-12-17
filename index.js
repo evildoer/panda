@@ -960,6 +960,9 @@ if (!BOT_RUN)
     const _argv = process.argv.slice (2).map (_a => String (_a).toLowerCase ());
     cliCmdName = CONSOLE_CMDS.find (_c => _argv.includes (_c)) || _argv[0] || '';
 }
+// v2.220: самопроверка -- только когда она и есть первая команда (`node . selftest`);
+// `node . fixauthors selftest` -- это fixauthors, а не самопроверка.
+const CLI_SELFTEST = !BOT_RUN && cliCmdName === 'selftest' && String (process.argv[2] || '').toLowerCase () === 'selftest';
 const CLI_BUDGET_S = { fixauthors: 600, backup: 300, restore: 300, checkpoint: 300, privacy: 300,
     cache: 300, ytdlp: 300, cookies: 120, voice: 120, stop: 60, obhod: 3600 };
 const CLI_BUDGET_DEFAULT_S = 120;
@@ -2965,7 +2968,7 @@ if (process.argv.slice (2).some (_a => /^compact$/i.test (_a)))
 }
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
-if (BOT_RUN || cliCmdName !== 'selftest') dbStartupGuard ();
+if (!CLI_SELFTEST) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
     {
@@ -10122,6 +10125,32 @@ async function runSelfTest ()
                 selfCheck ('ключ: личное право в комнате -- владелец, право от роли -- нет',
                     isOwner (chan ('u1', perm ('ManageRoles')).permissionOverwrites.cache.get ('u1')) === true &&
                     isOwner (chan ('u1', perm ('ManageRoles'), 0).permissionOverwrites.cache.get ('u1')) === false);
+                {
+                    const part = { id: 'u9', partial: true, roles: { cache: new Map () } };
+                    let calls = [], mode = 'ok';
+                    const fakeGuild = { members: { fetch: async o => {
+                        calls.push (o);
+                        if (mode === 'fail') throw new Error ('нет');
+                        return { id: 'u9', partial: false, roles: { cache: new Map ([['role1', {}]]) } };
+                    } } };
+                    const fresh = await memberWithRoles (SRV, fakeGuild, part);
+                    selfCheck ('участник: частичный -- запрос с force, роль нашлась',
+                        calls.length === 1 && calls[0] && calls[0].user === 'u9' && calls[0].force === true &&
+                        roleForManageExtra (SRV, fresh) === true);
+                    const before = calls.length;
+                    await memberWithRoles (SRV, fakeGuild, { id: 'u1', partial: false, roles: { cache: new Map ([['role1', {}]]) } });
+                    selfCheck ('участник: полный с ролями в кэше -- запроса нет', calls.length === before);
+                    setSrv ({ role_for_manage_toggle: false });
+                    await memberWithRoles (SRV, fakeGuild, part);
+                    selfCheck ('участник: ограничение выключено -- запроса нет', calls.length === before);
+                    setSrv ({ role_for_manage: '', role_for_manage_toggle: true });
+                    await memberWithRoles (SRV, fakeGuild, part);
+                    selfCheck ('участник: роль не задана -- запроса нет', calls.length === before);
+                    setSrv ({ role_for_manage: 'role1', role_for_manage_toggle: true });
+                    mode = 'fail';
+                    const kept = await memberWithRoles (SRV, fakeGuild, part);
+                    selfCheck ('участник: запрос не удался -- остаётся прежний', kept === part && calls.length === before + 1);
+                }
                 setSrv ({ tag_add: true });
                 selfCheck ('ключ: по умолчанию 🔑 и включён явным true',
                     tagOf (SRV) === TAG_DEFAULT && tagEnabled (SRV) === true);
@@ -23699,5 +23728,5 @@ for (const _cfgTmpl of (BOT_RUN ? configTemplateIssues ().hard : []))
 
 // v2.196 -- `node . selftest` гоняю в самом конце файла: раньше функции и константы ещё не готовы
 // (одна команда -- одно место, где точно объявлено всё).
-if (!BOT_RUN && cliCmdName === 'selftest')
+if (CLI_SELFTEST)
     runSelfTest ().then (_fail => $cliDone (_fail ? 1 : 0), _e => { console.error ('[selftest] ' + ((_e && _e.message) || _e)); $cliDone (1); });
