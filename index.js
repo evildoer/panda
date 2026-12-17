@@ -6932,19 +6932,42 @@ async function sweepNicks (server)
     }
 }
 
+// v2.224: личный temp-канал -- только тот, где у человека ЛИЧНО ManageChannels (он владелец).
+// Раньше подходила любая запись прав: ограничение (деф) в чужой temp-комнате принималось за
+// свою, и бот возвращал человека в комнату, из которой его только что выкинули.
+function tempOwnerChannel (guild, catId, uid)
+{
+    if (!guild || !guild.channels || !guild.channels.cache || !catId || !uid) return null;
+    const list = typeof guild.channels.cache.values === 'function'
+        ? [...guild.channels.cache.values ()] : [];
+    return list.find
+    (
+        c => c.parentId === catId &&
+             c.type === ChannelType.GuildVoice &&
+             hasPersonalManageChannel (c, uid)
+    ) || null;
+}
+
+// v2.224: один человек -- одна одновременная попытка создать/найти комнату. Иначе вход в лобби,
+// деф и проверка лобби могли запустить tempCreateFor вдвоём и создать две комнаты.
+var $tempCreateBusy = {};
 async function tempCreateFor (server, member)
 {
     const guild = client.guilds.cache.get (server);
     const catId = SERVERS[server].temp_category || '';
     const lobbyId = SERVERS[server].temp_lobby || '';
     if (!guild || !catId) return;
+    const lockKey = server + ':' + (member && member.id);
+    if ($tempCreateBusy[lockKey]) return $tempCreateBusy[lockKey];
+    const job = tempCreateForNow (server, guild, catId, lobbyId, member)
+        .finally (() => { delete $tempCreateBusy[lockKey]; });
+    $tempCreateBusy[lockKey] = job;
+    return job;
+}
+async function tempCreateForNow (server, guild, catId, lobbyId, member)
+{
     member = await memberWithRoles (server, guild, member);
-    let exists = guild.channels.cache.find
-    (
-        c => c.parentId === catId &&
-             c.type === ChannelType.GuildVoice &&
-             c.permissionOverwrites.cache.has (member.id)
-    );
+    let exists = tempOwnerChannel (guild, catId, member.id);
     if (exists)
     {
         if (member.voice.channelId && member.voice.channelId !== exists.id)
@@ -10281,6 +10304,17 @@ async function runSelfTest ()
                         const n5 = await catchUpOwnerRights (SRV, null, ch4, { cached: true });
                         selfCheck ('догон по кэшу: участник в кэше -- лишние права снимаются без запросов',
                             n5 === 1 && edits4.length === 1 && edits4[0][1].ManageRoles === null && edits4[0][1].MoveMembers === null, edits4);
+                        const foreign = chan ('u1', perm ('MuteMembers'));
+                        foreign.id = 'f1'; foreign.parentId = 'cat1'; foreign.type = ChannelType.GuildVoice;
+                        const own = chan ('u1', perm ('ManageChannels'));
+                        own.id = 'o1'; own.parentId = 'cat1'; own.type = ChannelType.GuildVoice;
+                        const other = chan ('u1', perm ('ManageChannels'));
+                        other.id = 'o2'; other.parentId = 'cat2'; other.type = ChannelType.GuildVoice;
+                        const fakeG = { channels: { cache: new Map ([['f1', foreign], ['o1', own], ['o2', other]]) } };
+                        selfCheck ('temp: чужая комната с ограничением -- не своя',
+                            tempOwnerChannel ({ channels: { cache: new Map ([['f1', foreign]]) } }, 'cat1', 'u1') === null);
+                        selfCheck ('temp: своя комната ищется по личному ManageChannels в своей категории',
+                            tempOwnerChannel (fakeG, 'cat1', 'u1') === own);
                     }
                 }
                 selfCheck ('владелец: любое из пяти личных прав -- владелец',
