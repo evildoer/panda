@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" font-family="Arial, Helvetica, sans-serif">
+  <rect width="900" height="420" rx="16" fill="#f2f3f7"/>
+  <!-- окно браузера -->
+  <rect x="40" y="30" width="820" height="360" rx="14" fill="#ffffff" stroke="#c9ccd4" stroke-width="2"/>
+  <rect x="40" y="30" width="820" height="56" rx="14" fill="#e6e8ef"/>
+  <circle cx="72" cy="58" r="8" fill="#ed4245"/><circle cx="98" cy="58" r="8" fill="#f0b232"/><circle cx="124" cy="58" r="8" fill="#23a55a"/>
+  <rect x="160" y="42" width="580" height="32" rx="8" fill="#ffffff" stroke="#c9ccd4"/>
+  <text x="176" y="64" font-size="18" fill="#313338">discord.com/developers/applications</text>
+  <!-- содержимое -->
+  <text x="80" y="140" font-size="24" font-weight="bold" fill="#313338">Applications</text>
+  <rect x="80" y="160" width="360" height="44" rx="8" fill="#f2f3f7" stroke="#c9ccd4"/>
+  <text x="96" y="188" font-size="18" fill="#6d6f78">Поиск приложений</text>
+  <rect x="640" y="160" width="180" height="46" rx="10" fill="#5865f2"/>
+  <text x="662" y="190" font-size="20" font-weight="bold" fill="#ffffff">New Application</text>
+  <!-- стрелка -->
+  <path d="M 690 232 Q 700 300 600 310" fill="none" stroke="#ed4245" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 618 292 L 596 311 L 622 318" fill="none" stroke="#ed4245" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="120" y="300" font-size="22" font-weight="bold" fill="#ed4245">1. Нажми сюда</text>
+  <text x="120" y="332" font-size="18" fill="#4e5058">Введи название бота и нажми Create</text>
+</svg>

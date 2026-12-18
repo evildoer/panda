@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" font-family="Arial, Helvetica, sans-serif">
+  <rect width="900" height="420" rx="16" fill="#f2f3f7"/>
+  <rect x="40" y="30" width="820" height="360" rx="14" fill="#313338"/>
+  <!-- вкладки слева -->
+  <text x="76" y="84" font-size="18" fill="#b5bac1">General Information</text>
+  <rect x="64" y="98" width="250" height="40" rx="8" fill="#5865f2"/>
+  <text x="88" y="125" font-size="20" font-weight="bold" fill="#ffffff">Bot</text>
+  <text x="76" y="170" font-size="18" fill="#b5bac1">OAuth2</text>
+  <text x="76" y="206" font-size="18" fill="#b5bac1">Installation</text>
+  <!-- правая часть -->
+  <text x="360" y="96" font-size="22" font-weight="bold" fill="#ffffff">Bot</text>
+  <rect x="360" y="120" width="460" height="58" rx="8" fill="#2b2d31"/>
+  <text x="380" y="155" font-size="18" fill="#dbdee1">Токен бота (Token)</text>
+  <rect x="630" y="131" width="160" height="36" rx="8" fill="#5865f2"/>
+  <text x="650" y="156" font-size="18" font-weight="bold" fill="#ffffff">Reset Token</text>
+  <!-- стрелка -->
+  <path d="M 710 196 L 710 232" fill="none" stroke="#ed4245" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 694 222 L 710 242 L 726 222" fill="none" stroke="#ed4245" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="380" y="278" font-size="22" font-weight="bold" fill="#ed4245">1. Reset Token, потом Copy</text>
+  <rect x="360" y="300" width="460" height="52" rx="8" fill="#1e1f22"/>
+  <text x="380" y="334" font-size="18" fill="#949ba4">Токен показывается ОДИН раз -- сразу сохрани его</text>
+</svg>

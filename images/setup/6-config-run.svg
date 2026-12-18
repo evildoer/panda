@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 420" font-family="Arial, Helvetica, sans-serif">
+  <rect width="900" height="420" rx="16" fill="#f2f3f7"/>
+  <rect x="40" y="30" width="820" height="360" rx="14" fill="#0c0c0c"/>
+  <rect x="40" y="30" width="820" height="46" rx="14" fill="#2b2d31"/>
+  <text x="66" y="60" font-size="18" fill="#ffffff">Командная строка -- папка бота</text>
+  <!-- шаг 5 -->
+  <text x="70" y="120" font-size="19" fill="#7dd3fc">Зависимости (один раз):</text>
+  <text x="70" y="152" font-size="20" fill="#ffffff">node-v24.21.0-win-x64\npm.cmd ci</text>
+  <!-- шаг 6 -->
+  <text x="70" y="210" font-size="19" fill="#7dd3fc">Конфиг:</text>
+  <text x="70" y="242" font-size="20" fill="#ffffff">copy config.minimal.json config.json</text>
+  <text x="70" y="270" font-size="17" fill="#9ca3af">открой config.json и впиши TOKEN и ID сервера</text>
+  <!-- шаг 7 -->
+  <text x="70" y="328" font-size="19" fill="#7dd3fc">Запуск:</text>
+  <rect x="70" y="342" width="140" height="34" rx="8" fill="#5865f2"/>
+  <text x="88" y="365" font-size="18" font-weight="bold" fill="#ffffff">node.cmd</text>
+  <text x="230" y="365" font-size="17" fill="#9ca3af">двойной клик по файлу в папке бота</text>
+</svg>

@@ -368,7 +368,8 @@ function earlyConfigCrash (e)
             ' 2. Впиши в него TOKEN из Discord Developer Portal (вкладка Bot -> Reset Token)',
             ' 3. Вместо ID_СЕРВЕРА впиши id своего сервера (режим разработчика -> ПКМ по серверу -> Копировать ID)',
             '',
-            ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+            ' Ссылка: https://discord.com/developers/applications -> твоё приложение -> Bot -> Reset Token',
+            ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
         ]);
         process.exit (2);
     }
@@ -1063,9 +1064,9 @@ if (BOT_RUN)
             'PANDAMIA Bot: в config.json не вписан TOKEN -- это шаг 6 установки.',
             '',
             ' Открой config.json (Блокнотом) и вставь токен бота в ключ "TOKEN", между кавычками.',
-            ' Токен: Discord Developer Portal -> твоё приложение -> Bot -> Reset Token -> Copy.',
+            ' Токен: https://discord.com/developers/applications -> твоё приложение -> Bot -> Reset Token -> Copy.',
             '',
-            ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+            ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
         ]);
         process.exit (2);
     }
@@ -1085,7 +1086,7 @@ if (!_depsOk)
         '     ' + _cmd,
         '',
         ' Нужен интернет, займёт около минуты. Потом запускай снова.',
-        ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+        ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
     ]);
     process.exit (2);
 }
