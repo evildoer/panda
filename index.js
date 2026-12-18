@@ -334,11 +334,33 @@
 // v2.126 -- пути и обрывы: при старте одна строка -- что сейчас работает (прямой путь, обход DPI, прокси, свой DoH-маршрут по адресам) и что включить, если не работает ничего; обрывы голоса и сети считаются (когда, сколько ждал, вернулся ли сам и с какой попытки) и видны в `node . net`; в /queue и /nowplaying видно, каким путём идёт звук; запас на диске по умолчанию 2 ГБ
 
 let $setupHint = false;   // v2.244: показали короткую подсказку по настройке -- это не аварийный сбой, отчёт не нужен
+let $guideOpened = false;
+function earlyOpenGuide ()
+{
+    // v2.246 -- человек скачал ZIP и не читает README: сами откроем инструкцию с картинками в браузере
+    if ($guideOpened || process.platform !== 'win32' || process.env.PANDAMIA_NO_OPEN === '1') return '';
+    try
+    {
+        const _fs = require ('fs');
+        const _name = ['1-НАЧНИ-ЗДЕСЬ.html', 'SETUP.html'].find (n => _fs.existsSync (__dirname + '/' + n));
+        if (!_name) return '';
+        $guideOpened = true;
+        require ('child_process').spawn ('explorer.exe', [__dirname + '\\' + _name],
+            { detached: true, stdio: 'ignore' }).unref ();
+        return _name;
+    }
+    catch (e) { return ''; }
+}
 function earlySetupNote (lines)
 {
     $setupHint = true;
     const bar = '============================================================';
-    try { process.stderr.write ('\n' + bar + '\n ' + lines.join ('\n ') + '\n' + bar + '\n\n'); } catch (e) { }
+    const _out = lines.slice ();
+    const _guide = earlyOpenGuide ();
+    _out.push ('', _guide
+        ? ' Инструкцию с картинками открыл в браузере: ' + _guide
+        : ' С картинками: открой 1-НАЧНИ-ЗДЕСЬ.html в папке бота (двойной клик) или README.md.');
+    try { process.stderr.write ('\n' + bar + '\n ' + _out.join ('\n ') + '\n' + bar + '\n\n'); } catch (e) { }
 }
 function earlyNodeDir ()
 {
@@ -369,7 +391,6 @@ function earlyConfigCrash (e)
             ' 3. Вместо ID_СЕРВЕРА впиши id своего сервера (режим разработчика -> ПКМ по серверу -> Копировать ID)',
             '',
             ' Ссылка: https://discord.com/developers/applications -> твоё приложение -> Bot -> Reset Token',
-            ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
         ]);
         process.exit (2);
     }
@@ -1061,12 +1082,10 @@ if (BOT_RUN)
     if (!_tok || _tok.length < 20 || /^(ТВОЙ_|YOUR_)/i.test (_tok))
     {
         earlySetupNote ([
-            'PANDAMIA Bot: в config.json не вписан TOKEN -- это шаг 6 установки.',
+            'PANDAMIA Bot: в config.json не вписан TOKEN.',
             '',
             ' Открой config.json (Блокнотом) и вставь токен бота в ключ "TOKEN", между кавычками.',
             ' Токен: https://discord.com/developers/applications -> твоё приложение -> Bot -> Reset Token -> Copy.',
-            '',
-            ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
         ]);
         process.exit (2);
     }
@@ -1078,7 +1097,7 @@ if (!_depsOk)
     const _nd = earlyNodeDir ();
     const _cmd = _nd ? _nd + '\\npm.cmd ci' : 'npm install';
     earlySetupNote ([
-        'PANDAMIA Bot: не установлены зависимости (нет папки node_modules) -- это шаг 5 установки.',
+        'PANDAMIA Bot: не установлены зависимости (нет папки node_modules).',
         '',
         ' Открой командную строку в папке бота (в Проводнике: в адресной строке набери cmd и нажми Enter)',
         ' и выполни одну команду:',
@@ -1086,7 +1105,6 @@ if (!_depsOk)
         '     ' + _cmd,
         '',
         ' Нужен интернет, займёт около минуты. Потом запускай снова.',
-        ' С картинками: открой SETUP.html в папке бота (двойной клик) или README.md.',
     ]);
     process.exit (2);
 }

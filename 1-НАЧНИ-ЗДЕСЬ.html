@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PANDAMIA Bot — НАЧНИ ЗДЕСЬ</title>
+<style>
+  :root { --ink: #1f2328; --muted: #57606a; --bg: #f2f3f7; --card: #ffffff; --line: #d0d7de; --accent: #5865f2; --ok: #23a55a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: Arial, "Segoe UI", sans-serif; font-size: 20px; line-height: 1.45; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 36px; margin: 8px 0 4px; }
+  .lead { color: var(--muted); font-size: 21px; margin: 0 0 22px; }
+  .step { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 22px 24px 24px; margin: 22px 0; }
+  .num { display: inline-block; background: var(--accent); color: #fff; font-weight: bold; border-radius: 999px; min-width: 44px; height: 44px; line-height: 44px; text-align: center; font-size: 24px; margin-right: 10px; vertical-align: middle; }
+  .step h2 { display: inline; font-size: 28px; margin: 0; vertical-align: middle; }
+  .step p { margin: 12px 0; }
+  .step img { display: block; width: 100%; height: auto; margin: 14px 0 6px; border-radius: 14px; border: 1px solid var(--line); }
+  a.btn { display: inline-block; background: var(--accent); color: #fff; text-decoration: none; font-weight: bold; font-size: 20px; padding: 12px 22px; border-radius: 12px; margin: 6px 8px 6px 0; }
+  a.btn:hover { filter: brightness(1.08); }
+  a.btn.green { background: var(--ok); }
+  .cmd { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
+  code, pre { font-family: Consolas, "Courier New", monospace; }
+  code { background: #eff1f5; border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; font-size: 19px; word-break: break-word; }
+  button.copy { background: #eff1f5; border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px; font-size: 18px; cursor: pointer; }
+  button.copy:hover { background: #e2e6ee; }
+  .note { background: #fff8e1; border: 1px solid #f0d58c; border-radius: 12px; padding: 12px 16px; margin: 12px 0; }
+  .ok { background: #e8f7ee; border: 1px solid #9fd8b6; border-radius: 12px; padding: 12px 16px; margin: 12px 0; }
+  footer { color: var(--muted); font-size: 18px; margin-top: 30px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🐼 PANDAMIA Bot — НАЧНИ ЗДЕСЬ</h1>
+  <p class="lead">Ты скачал и распаковал бота. Дальше семь шагов с картинками. Нужны только аккаунт Discord, сервер (где ты администратор) и интернет. Ставить ничего не нужно: Node уже лежит в папке бота.</p>
+
+  <div class="step">
+    <span class="num">1</span><h2>Создай приложение</h2>
+    <p>Открой сайт Discord для разработчиков, нажми <b>New Application</b>, введи любое название и подтверди.</p>
+    <a class="btn" href="https://discord.com/developers/applications" target="_blank" rel="noopener">Открыть Discord Developer Portal</a>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDwhLS0g0L7QutC90L4g0LHRgNCw0YPQt9C10YDQsCAtLT4KICA8cmVjdCB4PSI0MCIgeT0iMzAiIHdpZHRoPSI4MjAiIGhlaWdodD0iMzYwIiByeD0iMTQiIGZpbGw9IiNmZmZmZmYiIHN0cm9rZT0iI2M5Y2NkNCIgc3Ryb2tlLXdpZHRoPSIyIi8+CiAgPHJlY3QgeD0iNDAiIHk9IjMwIiB3aWR0aD0iODIwIiBoZWlnaHQ9IjU2IiByeD0iMTQiIGZpbGw9IiNlNmU4ZWYiLz4KICA8Y2lyY2xlIGN4PSI3MiIgY3k9IjU4IiByPSI4IiBmaWxsPSIjZWQ0MjQ1Ii8+PGNpcmNsZSBjeD0iOTgiIGN5PSI1OCIgcj0iOCIgZmlsbD0iI2YwYjIzMiIvPjxjaXJjbGUgY3g9IjEyNCIgY3k9IjU4IiByPSI4IiBmaWxsPSIjMjNhNTVhIi8+CiAgPHJlY3QgeD0iMTYwIiB5PSI0MiIgd2lkdGg9IjU4MCIgaGVpZ2h0PSIzMiIgcng9IjgiIGZpbGw9IiNmZmZmZmYiIHN0cm9rZT0iI2M5Y2NkNCIvPgogIDx0ZXh0IHg9IjE3NiIgeT0iNjQiIGZvbnQtc2l6ZT0iMTgiIGZpbGw9IiMzMTMzMzgiPmRpc2NvcmQuY29tL2RldmVsb3BlcnMvYXBwbGljYXRpb25zPC90ZXh0PgogIDwhLS0g0YHQvtC00LXRgNC20LjQvNC+0LUgLS0+CiAgPHRleHQgeD0iODAiIHk9IjE0MCIgZm9udC1zaXplPSIyNCIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiMzMTMzMzgiPkFwcGxpY2F0aW9uczwvdGV4dD4KICA8cmVjdCB4PSI4MCIgeT0iMTYwIiB3aWR0aD0iMzYwIiBoZWlnaHQ9IjQ0IiByeD0iOCIgZmlsbD0iI2YyZjNmNyIgc3Ryb2tlPSIjYzljY2Q0Ii8+CiAgPHRleHQgeD0iOTYiIHk9IjE4OCIgZm9udC1zaXplPSIxOCIgZmlsbD0iIzZkNmY3OCI+0J/QvtC40YHQuiDQv9GA0LjQu9C+0LbQtdC90LjQuTwvdGV4dD4KICA8cmVjdCB4PSI2NDAiIHk9IjE2MCIgd2lkdGg9IjE4MCIgaGVpZ2h0PSI0NiIgcng9IjEwIiBmaWxsPSIjNTg2NWYyIi8+CiAgPHRleHQgeD0iNjYyIiB5PSIxOTAiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZmZmZmZmIj5OZXcgQXBwbGljYXRpb248L3RleHQ+CiAgPCEtLSDRgdGC0YDQtdC70LrQsCAtLT4KICA8cGF0aCBkPSJNIDY5MCAyMzIgUSA3MDAgMzAwIDYwMCAzMTAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2VkNDI0NSIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8cGF0aCBkPSJNIDYxOCAyOTIgTCA1OTYgMzExIEwgNjIyIDMxOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZWQ0MjQ1IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPgogIDx0ZXh0IHg9IjEyMCIgeT0iMzAwIiBmb250LXNpemU9IjIyIiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2VkNDI0NSI+MS4g0J3QsNC20LzQuCDRgdGO0LTQsDwvdGV4dD4KICA8dGV4dCB4PSIxMjAiIHk9IjMzMiIgZm9udC1zaXplPSIxOCIgZmlsbD0iIzRlNTA1OCI+0JLQstC10LTQuCDQvdCw0LfQstCw0L3QuNC1INCx0L7RgtCwINC4INC90LDQttC80LggQ3JlYXRlPC90ZXh0Pgo8L3N2Zz4K" alt="Кнопка New Application на странице Applications">
+  </div>
+
+  <div class="step">
+    <span class="num">2</span><h2>Возьми токен бота</h2>
+    <p>В приложении слева открой вкладку <b>Bot</b>, нажми <b>Reset Token</b>, затем <b>Copy</b> и сразу сохрани токен куда-нибудь. Он показывается <b>один раз</b>. Это секрет: никому его не показывай.</p>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjgyMCIgaGVpZ2h0PSIzNjAiIHJ4PSIxNCIgZmlsbD0iIzMxMzMzOCIvPgogIDwhLS0g0LLQutC70LDQtNC60Lgg0YHQu9C10LLQsCAtLT4KICA8dGV4dCB4PSI3NiIgeT0iODQiIGZvbnQtc2l6ZT0iMTgiIGZpbGw9IiNiNWJhYzEiPkdlbmVyYWwgSW5mb3JtYXRpb248L3RleHQ+CiAgPHJlY3QgeD0iNjQiIHk9Ijk4IiB3aWR0aD0iMjUwIiBoZWlnaHQ9IjQwIiByeD0iOCIgZmlsbD0iIzU4NjVmMiIvPgogIDx0ZXh0IHg9Ijg4IiB5PSIxMjUiIGZvbnQtc2l6ZT0iMjAiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZmZmZmZmIj5Cb3Q8L3RleHQ+CiAgPHRleHQgeD0iNzYiIHk9IjE3MCIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2I1YmFjMSI+T0F1dGgyPC90ZXh0PgogIDx0ZXh0IHg9Ijc2IiB5PSIyMDYiIGZvbnQtc2l6ZT0iMTgiIGZpbGw9IiNiNWJhYzEiPkluc3RhbGxhdGlvbjwvdGV4dD4KICA8IS0tINC/0YDQsNCy0LDRjyDRh9Cw0YHRgtGMIC0tPgogIDx0ZXh0IHg9IjM2MCIgeT0iOTYiIGZvbnQtc2l6ZT0iMjIiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZmZmZmZmIj5Cb3Q8L3RleHQ+CiAgPHJlY3QgeD0iMzYwIiB5PSIxMjAiIHdpZHRoPSI0NjAiIGhlaWdodD0iNTgiIHJ4PSI4IiBmaWxsPSIjMmIyZDMxIi8+CiAgPHRleHQgeD0iMzgwIiB5PSIxNTUiIGZvbnQtc2l6ZT0iMTgiIGZpbGw9IiNkYmRlZTEiPtCi0L7QutC10L0g0LHQvtGC0LAgKFRva2VuKTwvdGV4dD4KICA8cmVjdCB4PSI2MzAiIHk9IjEzMSIgd2lkdGg9IjE2MCIgaGVpZ2h0PSIzNiIgcng9IjgiIGZpbGw9IiM1ODY1ZjIiLz4KICA8dGV4dCB4PSI2NTAiIHk9IjE1NiIgZm9udC1zaXplPSIxOCIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPlJlc2V0IFRva2VuPC90ZXh0PgogIDwhLS0g0YHRgtGA0LXQu9C60LAgLS0+CiAgPHBhdGggZD0iTSA3MTAgMTk2IEwgNzEwIDIzMiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZWQ0MjQ1IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxwYXRoIGQ9Ik0gNjk0IDIyMiBMIDcxMCAyNDIgTCA3MjYgMjIyIiBmaWxsPSJub25lIiBzdHJva2U9IiNlZDQyNDUiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPHRleHQgeD0iMzgwIiB5PSIyNzgiIGZvbnQtc2l6ZT0iMjIiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZWQ0MjQ1Ij4xLiBSZXNldCBUb2tlbiwg0L/QvtGC0L7QvCBDb3B5PC90ZXh0PgogIDxyZWN0IHg9IjM2MCIgeT0iMzAwIiB3aWR0aD0iNDYwIiBoZWlnaHQ9IjUyIiByeD0iOCIgZmlsbD0iIzFlMWYyMiIvPgogIDx0ZXh0IHg9IjM4MCIgeT0iMzM0IiBmb250LXNpemU9IjE4IiBmaWxsPSIjOTQ5YmE0Ij7QotC+0LrQtdC9INC/0L7QutCw0LfRi9Cy0LDQtdGC0YHRjyDQntCU0JjQnSDRgNCw0LcgLS0g0YHRgNCw0LfRgyDRgdC+0YXRgNCw0L3QuCDQtdCz0L48L3RleHQ+Cjwvc3ZnPgo=" alt="Вкладка Bot и кнопка Reset Token">
+  </div>
+
+  <div class="step">
+    <span class="num">3</span><h2>Включи два переключателя</h2>
+    <p>На той же вкладке <b>Bot</b>, в разделе <b>Privileged Gateway Intents</b>, включи <b>Server Members Intent</b> и <b>Message Content Intent</b> (ползунки станут зелёными), потом нажми <b>Save Changes</b>.</p>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjgyMCIgaGVpZ2h0PSIzNjAiIHJ4PSIxNCIgZmlsbD0iIzMxMzMzOCIvPgogIDx0ZXh0IHg9Ijc2IiB5PSI5MCIgZm9udC1zaXplPSIyMiIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPlByaXZpbGVnZWQgR2F0ZXdheSBJbnRlbnRzPC90ZXh0PgogIDwhLS0g0L/QtdGA0LXQutC70Y7Rh9Cw0YLQtdC70YwgMSAtLT4KICA8cmVjdCB4PSI3MCIgeT0iMTIwIiB3aWR0aD0iNTAwIiBoZWlnaHQ9Ijc2IiByeD0iMTAiIGZpbGw9IiMyYjJkMzEiLz4KICA8dGV4dCB4PSI5MCIgeT0iMTUyIiBmb250LXNpemU9IjE5IiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2ZmZmZmZiI+U2VydmVyIE1lbWJlcnMgSW50ZW50PC90ZXh0PgogIDx0ZXh0IHg9IjkwIiB5PSIxNzgiIGZvbnQtc2l6ZT0iMTUiIGZpbGw9IiNiNWJhYzEiPtCy0YXQvtC0INC4INCy0YvRhdC+0LQg0YPRh9Cw0YHRgtC90LjQutC+0LIsINC90LjQutC4LCDQv9GA0LjQstC10YLRgdGC0LLQuNC1PC90ZXh0PgogIDxyZWN0IHg9IjY5MCIgeT0iMTM4IiB3aWR0aD0iNzQiIGhlaWdodD0iMzgiIHJ4PSIxOSIgZmlsbD0iIzIzYTU1YSIvPgogIDxjaXJjbGUgY3g9Ijc0NSIgY3k9IjE1NyIgcj0iMTQiIGZpbGw9IiNmZmZmZmYiLz4KICA8IS0tINC/0LXRgNC10LrQu9GO0YfQsNGC0LXQu9GMIDIgLS0+CiAgPHJlY3QgeD0iNzAiIHk9IjIxNiIgd2lkdGg9IjUwMCIgaGVpZ2h0PSI3NiIgcng9IjEwIiBmaWxsPSIjMmIyZDMxIi8+CiAgPHRleHQgeD0iOTAiIHk9IjI0OCIgZm9udC1zaXplPSIxOSIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPk1lc3NhZ2UgQ29udGVudCBJbnRlbnQ8L3RleHQ+CiAgPHRleHQgeD0iOTAiIHk9IjI3NCIgZm9udC1zaXplPSIxNSIgZmlsbD0iI2I1YmFjMSI+0YLQtdC60YHRgiDRgdC+0L7QsdGJ0LXQvdC40LksINC60L7QvNCw0L3QtNGLINC4INC/0LXRgNC10YHRi9C70LrQsDwvdGV4dD4KICA8cmVjdCB4PSI2OTAiIHk9IjIzNCIgd2lkdGg9Ijc0IiBoZWlnaHQ9IjM4IiByeD0iMTkiIGZpbGw9IiMyM2E1NWEiLz4KICA8Y2lyY2xlIGN4PSI3NDUiIGN5PSIyNTMiIHI9IjE0IiBmaWxsPSIjZmZmZmZmIi8+CiAgPCEtLSDRgdGC0YDQtdC70LrQsCAtLT4KICA8cGF0aCBkPSJNIDc2MCAyODUgTCA3NjAgMzE1IiBmaWxsPSJub25lIiBzdHJva2U9IiNlZDQyNDUiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CiAgPHBhdGggZD0iTSA3NDQgMzA1IEwgNzYwIDMyNSBMIDc3NiAzMDUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2VkNDI0NSIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8cmVjdCB4PSI2MDAiIHk9IjMzMCIgd2lkdGg9IjE5MCIgaGVpZ2h0PSI0MiIgcng9IjgiIGZpbGw9IiMyM2E1NWEiLz4KICA8dGV4dCB4PSI2MjIiIHk9IjM1OCIgZm9udC1zaXplPSIxOSIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPlNhdmUgQ2hhbmdlczwvdGV4dD4KICA8dGV4dCB4PSI3NiIgeT0iMzQyIiBmb250LXNpemU9IjIyIiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2VkNDI0NSI+MS4g0JLQutC70Y7Rh9C4INC+0LHQsCAo0LfQtdC70ZHQvdGL0LUpPC90ZXh0PgogIDx0ZXh0IHg9Ijc2IiB5PSIzNzAiIGZvbnQtc2l6ZT0iMTgiIGZpbGw9IiNiNWJhYzEiPjIuINCd0LDQttC80LggU2F2ZSBDaGFuZ2VzPC90ZXh0Pgo8L3N2Zz4K" alt="Два включённых переключателя intents и кнопка Save Changes">
+  </div>
+
+  <div class="step">
+    <span class="num">4</span><h2>Пригласи бота на сервер</h2>
+    <p>Слева открой <b>OAuth2</b> → <b>URL Generator</b>. Отметь <b>bot</b> и <b>applications.commands</b>, в <b>Bot Permissions</b> выбери <b>Administrator</b>. Скопируй ссылку внизу, открой её в браузере, выбери свой сервер и нажми <b>Authorize</b>.</p>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjgyMCIgaGVpZ2h0PSIzNjAiIHJ4PSIxNCIgZmlsbD0iIzMxMzMzOCIvPgogIDx0ZXh0IHg9IjcwIiB5PSI4NCIgZm9udC1zaXplPSIyMCIgZmlsbD0iI2I1YmFjMSI+T0F1dGgyPC90ZXh0PgogIDx0ZXh0IHg9IjE3MCIgeT0iODQiIGZvbnQtc2l6ZT0iMjAiIGZpbGw9IiNiNWJhYzEiPlVSTCBHZW5lcmF0b3I8L3RleHQ+CiAgPHJlY3QgeD0iMTYwIiB5PSI5MiIgd2lkdGg9IjE2MCIgaGVpZ2h0PSIxMCIgcng9IjUiIGZpbGw9IiM1ODY1ZjIiLz4KICA8IS0tIHNjb3BlcyAtLT4KICA8dGV4dCB4PSI3MCIgeT0iMTQwIiBmb250LXNpemU9IjE5IiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2ZmZmZmZiI+U2NvcGVzPC90ZXh0PgogIDxyZWN0IHg9IjcwIiB5PSIxNTQiIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgcng9IjUiIGZpbGw9IiM1ODY1ZjIiLz48cGF0aCBkPSJNIDc1IDE2NiBMIDgwIDE3MiBMIDkwIDE2MCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjMiLz4KICA8dGV4dCB4PSIxMDQiIHk9IjE3MyIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2RiZGVlMSI+Ym90PC90ZXh0PgogIDxyZWN0IHg9IjcwIiB5PSIxODgiIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgcng9IjUiIGZpbGw9IiM1ODY1ZjIiLz48cGF0aCBkPSJNIDc1IDIwMCBMIDgwIDIwNiBMIDkwIDE5NCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjMiLz4KICA8dGV4dCB4PSIxMDQiIHk9IjIwNyIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2RiZGVlMSI+YXBwbGljYXRpb25zLmNvbW1hbmRzPC90ZXh0PgogIDwhLS0gcGVybWlzc2lvbnMgLS0+CiAgPHRleHQgeD0iMzMwIiB5PSIxNDAiIGZvbnQtc2l6ZT0iMTkiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZmZmZmZmIj5Cb3QgUGVybWlzc2lvbnM8L3RleHQ+CiAgPHJlY3QgeD0iMzMwIiB5PSIxNTQiIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgcng9IjUiIGZpbGw9IiM1ODY1ZjIiLz48cGF0aCBkPSJNIDMzNSAxNjYgTCAzNDAgMTcyIEwgMzUwIDE2MCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjMiLz4KICA8dGV4dCB4PSIzNjQiIHk9IjE3MyIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2RiZGVlMSI+QWRtaW5pc3RyYXRvcjwvdGV4dD4KICA8IS0tIHVybCAtLT4KICA8cmVjdCB4PSI3MCIgeT0iMjQ2IiB3aWR0aD0iNjMwIiBoZWlnaHQ9IjQ2IiByeD0iOCIgZmlsbD0iIzFlMWYyMiIvPgogIDx0ZXh0IHg9Ijg2IiB5PSIyNzUiIGZvbnQtc2l6ZT0iMTciIGZpbGw9IiM5NDliYTQiPmh0dHBzOi8vZGlzY29yZC5jb20vb2F1dGgyL2F1dGhvcml6ZT9jbGllbnRfaWQ9Li4uPC90ZXh0PgogIDxyZWN0IHg9IjcxNiIgeT0iMjQ2IiB3aWR0aD0iMTEwIiBoZWlnaHQ9IjQ2IiByeD0iOCIgZmlsbD0iIzU4NjVmMiIvPgogIDx0ZXh0IHg9IjczOCIgeT0iMjc1IiBmb250LXNpemU9IjE4IiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2ZmZmZmZiI+Q29weTwvdGV4dD4KICA8IS0tIGF1dGhvcml6ZSAtLT4KICA8cmVjdCB4PSI2MjAiIHk9IjMyNiIgd2lkdGg9IjIwNiIgaGVpZ2h0PSI0NCIgcng9IjgiIGZpbGw9IiMyM2E1NWEiLz4KICA8dGV4dCB4PSI2NDIiIHk9IjM1NSIgZm9udC1zaXplPSIxOSIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPkF1dGhvcml6ZTwvdGV4dD4KICA8dGV4dCB4PSI3MCIgeT0iMzM2IiBmb250LXNpemU9IjIwIiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2VkNDI0NSI+MS4g0J7RgtC80LXRgtGMIGJvdCDQuCBhcHBsaWNhdGlvbnMuY29tbWFuZHM8L3RleHQ+CiAgPHRleHQgeD0iNzAiIHk9IjM2NiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNlZDQyNDUiPjIuIEFkbWluaXN0cmF0b3IsIENvcHksINC+0YLQutGA0L7QuSDRgdGB0YvQu9C60YM8L3RleHQ+Cjwvc3ZnPgo=" alt="OAuth2 URL Generator: scopes, Administrator и ссылка">
+  </div>
+
+  <div class="step">
+    <span class="num">5</span><h2>Узнай ID своего сервера</h2>
+    <p>В Discord открой <b>Настройки</b> → <b>Дополнительно</b> и включи <b>Режим разработчика</b>. Потом нажми правой кнопкой мыши по значку сервера → <b>Копировать ID сервера</b>.</p>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDwhLS0g0L3QsNGB0YLRgNC+0LnQutC4IC0tPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjQwMCIgaGVpZ2h0PSIzNjAiIHJ4PSIxNCIgZmlsbD0iIzMxMzMzOCIvPgogIDx0ZXh0IHg9IjY2IiB5PSI4MiIgZm9udC1zaXplPSIyMCIgZm9udC13ZWlnaHQ9ImJvbGQiIGZpbGw9IiNmZmZmZmYiPtCd0LDRgdGC0YDQvtC50LrQuDwvdGV4dD4KICA8dGV4dCB4PSI2NiIgeT0iMTI2IiBmb250LXNpemU9IjE4IiBmaWxsPSIjYjViYWMxIj7QlNC+0L/QvtC70L3QuNGC0LXQu9GM0L3QvjwvdGV4dD4KICA8cmVjdCB4PSI1NiIgeT0iMTQ2IiB3aWR0aD0iMzY4IiBoZWlnaHQ9IjU4IiByeD0iOCIgZmlsbD0iIzJiMmQzMSIvPgogIDx0ZXh0IHg9Ijc2IiB5PSIxODIiIGZvbnQtc2l6ZT0iMTkiIGZpbGw9IiNmZmZmZmYiPtCg0LXQttC40Lwg0YDQsNC30YDQsNCx0L7RgtGH0LjQutCwPC90ZXh0PgogIDxyZWN0IHg9IjMyNiIgeT0iMTU4IiB3aWR0aD0iNjIiIGhlaWdodD0iMzQiIHJ4PSIxNyIgZmlsbD0iIzIzYTU1YSIvPgogIDxjaXJjbGUgY3g9IjM3MyIgY3k9IjE3NSIgcj0iMTIiIGZpbGw9IiNmZmZmZmYiLz4KICA8dGV4dCB4PSI2NiIgeT0iMjUwIiBmb250LXNpemU9IjE4IiBmaWxsPSIjYjViYWMxIj7QndCw0LbQvNC4INC/0L7Qu9C30YPQvdC+0LogLS0g0L7QvSDRgdGC0LDQvdC10YIg0LfQtdC70ZHQvdGL0Lw8L3RleHQ+CiAgPCEtLSDQvNC10L3RjiDRgdC10YDQstC10YDQsCAtLT4KICA8cmVjdCB4PSI0NzAiIHk9IjMwIiB3aWR0aD0iMzkwIiBoZWlnaHQ9IjM2MCIgcng9IjE0IiBmaWxsPSIjMzEzMzM4Ii8+CiAgPGNpcmNsZSBjeD0iNTA2IiBjeT0iODYiIHI9IjE4IiBmaWxsPSIjNTg2NWYyIi8+CiAgPHRleHQgeD0iNTM2IiB5PSI5MiIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2ZmZmZmZiI+0JzQvtC5INGB0LXRgNCy0LXRgDwvdGV4dD4KICA8cmVjdCB4PSI0OTAiIHk9IjEyMCIgd2lkdGg9IjM1MCIgaGVpZ2h0PSI0MiIgcng9IjgiIGZpbGw9IiMyYjJkMzEiLz4KICA8dGV4dCB4PSI1MTAiIHk9IjE0OCIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2RiZGVlMSI+0J/RgNC40LPQu9Cw0YHQuNGC0Ywg0LvRjtC00LXQuTwvdGV4dD4KICA8cmVjdCB4PSI0OTAiIHk9IjE3MCIgd2lkdGg9IjM1MCIgaGVpZ2h0PSI0MiIgcng9IjgiIGZpbGw9IiMyYjJkMzEiLz4KICA8dGV4dCB4PSI1MTAiIHk9IjE5OCIgZm9udC1zaXplPSIxOCIgZmlsbD0iI2RiZGVlMSI+0J3QsNGB0YLRgNC+0LnQutC4INGB0LXRgNCy0LXRgNCwPC90ZXh0PgogIDxyZWN0IHg9IjQ5MCIgeT0iMjIwIiB3aWR0aD0iMzUwIiBoZWlnaHQ9IjQyIiByeD0iOCIgZmlsbD0iIzU4NjVmMiIvPgogIDx0ZXh0IHg9IjUxMCIgeT0iMjQ4IiBmb250LXNpemU9IjE4IiBmb250LXdlaWdodD0iYm9sZCIgZmlsbD0iI2ZmZmZmZiI+0JrQvtC/0LjRgNC+0LLQsNGC0YwgSUQg0YHQtdGA0LLQtdGA0LA8L3RleHQ+CiAgPHBhdGggZD0iTSA2MDAgMjc0IEwgNjAwIDMwNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZWQ0MjQ1IiBzdHJva2Utd2lkdGg9IjYiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxwYXRoIGQ9Ik0gNTg0IDI5NiBMIDYwMCAzMTYgTCA2MTYgMjk2IiBmaWxsPSJub25lIiBzdHJva2U9IiNlZDQyNDUiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPHRleHQgeD0iNTAwIiB5PSIzNTYiIGZvbnQtc2l6ZT0iMTkiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZWQ0MjQ1Ij7Qn9Ca0Jwg0L/QviDQt9C90LDRh9C60YMg0YHQtdGA0LLQtdGA0LA8L3RleHQ+Cjwvc3ZnPgo=" alt="Режим разработчика и Копировать ID сервера">
+  </div>
+
+  <div class="step">
+    <span class="num">6</span><h2>Поставь зависимости</h2>
+    <p>Открой командную строку в папке бота: в Проводнике щёлкни по адресной строке сверху, набери <code>cmd</code> и нажми Enter. В чёрном окне выполни одну команду (нужен интернет, около минуты):</p>
+    <div class="cmd"><code>node-v24.21.0-win-x64\npm.cmd ci</code><button class="copy" data-copy="node-v24.21.0-win-x64\npm.cmd ci">Скопировать</button></div>
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5MDAgNDIwIiBmb250LWZhbWlseT0iQXJpYWwsIEhlbHZldGljYSwgc2Fucy1zZXJpZiI+CiAgPHJlY3Qgd2lkdGg9IjkwMCIgaGVpZ2h0PSI0MjAiIHJ4PSIxNiIgZmlsbD0iI2YyZjNmNyIvPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjgyMCIgaGVpZ2h0PSIzNjAiIHJ4PSIxNCIgZmlsbD0iIzBjMGMwYyIvPgogIDxyZWN0IHg9IjQwIiB5PSIzMCIgd2lkdGg9IjgyMCIgaGVpZ2h0PSI0NiIgcng9IjE0IiBmaWxsPSIjMmIyZDMxIi8+CiAgPHRleHQgeD0iNjYiIHk9IjYwIiBmb250LXNpemU9IjE4IiBmaWxsPSIjZmZmZmZmIj7QmtC+0LzQsNC90LTQvdCw0Y8g0YHRgtGA0L7QutCwIC0tINC/0LDQv9C60LAg0LHQvtGC0LA8L3RleHQ+CiAgPCEtLSDRiNCw0LMgNSAtLT4KICA8dGV4dCB4PSI3MCIgeT0iMTIwIiBmb250LXNpemU9IjE5IiBmaWxsPSIjN2RkM2ZjIj7Ql9Cw0LLQuNGB0LjQvNC+0YHRgtC4ICjQvtC00LjQvSDRgNCw0LcpOjwvdGV4dD4KICA8dGV4dCB4PSI3MCIgeT0iMTUyIiBmb250LXNpemU9IjIwIiBmaWxsPSIjZmZmZmZmIj5ub2RlLXYyNC4yMS4wLXdpbi14NjRcbnBtLmNtZCBjaTwvdGV4dD4KICA8IS0tINGI0LDQsyA2IC0tPgogIDx0ZXh0IHg9IjcwIiB5PSIyMTAiIGZvbnQtc2l6ZT0iMTkiIGZpbGw9IiM3ZGQzZmMiPtCa0L7QvdGE0LjQszo8L3RleHQ+CiAgPHRleHQgeD0iNzAiIHk9IjI0MiIgZm9udC1zaXplPSIyMCIgZmlsbD0iI2ZmZmZmZiI+Y29weSBjb25maWcubWluaW1hbC5qc29uIGNvbmZpZy5qc29uPC90ZXh0PgogIDx0ZXh0IHg9IjcwIiB5PSIyNzAiIGZvbnQtc2l6ZT0iMTciIGZpbGw9IiM5Y2EzYWYiPtC+0YLQutGA0L7QuSBjb25maWcuanNvbiDQuCDQstC/0LjRiNC4IFRPS0VOINC4IElEINGB0LXRgNCy0LXRgNCwPC90ZXh0PgogIDwhLS0g0YjQsNCzIDcgLS0+CiAgPHRleHQgeD0iNzAiIHk9IjMyOCIgZm9udC1zaXplPSIxOSIgZmlsbD0iIzdkZDNmYyI+0JfQsNC/0YPRgdC6OjwvdGV4dD4KICA8cmVjdCB4PSI3MCIgeT0iMzQyIiB3aWR0aD0iMTQwIiBoZWlnaHQ9IjM0IiByeD0iOCIgZmlsbD0iIzU4NjVmMiIvPgogIDx0ZXh0IHg9Ijg4IiB5PSIzNjUiIGZvbnQtc2l6ZT0iMTgiIGZvbnQtd2VpZ2h0PSJib2xkIiBmaWxsPSIjZmZmZmZmIj5ub2RlLmNtZDwvdGV4dD4KICA8dGV4dCB4PSIyMzAiIHk9IjM2NSIgZm9udC1zaXplPSIxNyIgZmlsbD0iIzljYTNhZiI+0LTQstC+0LnQvdC+0Lkg0LrQu9C40Log0L/QviDRhNCw0LnQu9GDINCyINC/0LDQv9C60LUg0LHQvtGC0LA8L3RleHQ+Cjwvc3ZnPgo=" alt="Команды в командной строке: зависимости, конфиг, запуск">
+  </div>
+
+  <div class="step">
+    <span class="num">7</span><h2>Создай config.json и запусти</h2>
+    <p>В той же командной строке выполни:</p>
+    <div class="cmd"><code>copy config.minimal.json config.json</code><button class="copy" data-copy="copy config.minimal.json config.json">Скопировать</button></div>
+    <p>Открой <code>config.json</code> в Блокноте и впиши:</p>
+    <ul>
+      <li><b>TOKEN</b> — токен из шага 2, между кавычками;</li>
+      <li>вместо <b>ID_СЕРВЕРА</b> — id сервера из шага 5, тоже в кавычках;</li>
+      <li><code>"allow": true</code> у этого сервера не трогай.</li>
+    </ul>
+    <p>Сохрани файл. Теперь <b>двойной клик по <code>node.cmd</code></b> — бот запустится, в окне пойдёт живой лог.</p>
+    <div class="ok">Если что-то не сделано (нет config.json, не вписан TOKEN, не поставлены зависимости), бот не упадёт молча, а коротко напишет, какой шаг пропущен.</div>
+    <div class="note">Остановить бота: <b>Ctrl+C</b>, затем <b>Y</b>. Запустить снова: двойной клик по <code>node.cmd</code> (или <code>node .</code> в окне бота).</div>
+  </div>
+
+  <footer>Подробный текстовый справочник — <code>README.md</code> рядом с ботом. Эта же страница лежит под именем <code>SETUP.html</code>. Все команды и настройки — в <code>config.example.json</code>.</footer>
+</main>
+<script>
+document.querySelectorAll('button.copy').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var text = b.getAttribute('data-copy') || '';
+    var done = function () { var old = b.textContent; b.textContent = 'Готово'; setTimeout(function () { b.textContent = old; }, 1200); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(text, b); });
+    } else { fallback(text, b); }
+  });
+});
+function fallback(text, b) {
+  var ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); b.textContent = 'Готово'; setTimeout(function () { b.textContent = 'Скопировать'; }, 1200); } catch (e) {}
+  document.body.removeChild(ta);
+}
+</script>
+</body>
+</html>
