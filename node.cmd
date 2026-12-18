@@ -40,7 +40,9 @@ chcp 65001 >nul 2>&1
 set "NDIR="
 for /f "delims=" %%E in ('dir /b /ad "%~dp0node-v*-win-x64" 2^>nul') do if exist "%~dp0%%E\node.exe" if not defined NDIR set "NDIR=%~dp0%%E"
 if defined NDIR set "PATH=%NDIR%;%PATH%"
-if defined NDIR (echo [node] bundled Node: %NDIR%) else (echo [node] bundled Node not found -- using system node)
+rem v2.247: no parenthesized block around %NDIR% -- a path with "(" or ")" (e.g. "panda-main (1)") breaks cmd parsing inside ( ... )
+if defined NDIR echo [node] bundled Node: %NDIR%
+if not defined NDIR echo [node] bundled Node not found -- using system node
 title PANDAMIA BOT
 pushd "%~dp0"
 echo [%DATE% %TIME%] --- BOT STARTED. Stop: Ctrl+C, then Y. Start again: node . ---
