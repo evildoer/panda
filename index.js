@@ -333,8 +333,45 @@
 // v2.127 -- связь видно и лечится сама: /health говорит, сколько было обрывов голоса и сети, вернулся ли бот сам и каким путём идёт звук; когда ни один путь не работает, бот сам приносит движок обхода и запускает хранителя из планировщика, а если прав не хватило -- честно пишет владельцу, чего именно (ключ MUSIC.dpi_heal)
 // v2.126 -- пути и обрывы: при старте одна строка -- что сейчас работает (прямой путь, обход DPI, прокси, свой DoH-маршрут по адресам) и что включить, если не работает ничего; обрывы голоса и сети считаются (когда, сколько ждал, вернулся ли сам и с какой попытки) и видны в `node . net`; в /queue и /nowplaying видно, каким путём идёт звук; запас на диске по умолчанию 2 ГБ
 
+let $setupHint = false;   // v2.244: показали короткую подсказку по настройке -- это не аварийный сбой, отчёт не нужен
+function earlySetupNote (lines)
+{
+    $setupHint = true;
+    const bar = '============================================================';
+    try { process.stderr.write ('\n' + bar + '\n ' + lines.join ('\n ') + '\n' + bar + '\n\n'); } catch (e) { }
+}
+function earlyNodeDir ()
+{
+    // портативный Node рядом с ботом (node-v24.21.0-win-x64 и т.п.) -- чтобы подсказать точную команду
+    try
+    {
+        const _fs = require ('fs');
+        return _fs.readdirSync (__dirname).find (n =>
+            /^node-v\d[\w.-]*-win-x64$/.test (n) && _fs.existsSync (__dirname + '/' + n + '/npm.cmd')) || '';
+    }
+    catch (e) { return ''; }
+}
 function earlyConfigCrash (e)
 {
+    // v2.244 -- человек мог просто скачать ZIP и запустить: если config.json ещё нет, не аварийный отчёт,
+    // а короткая подсказка, что сделать (те же вопросы, что в README, раздел «Установка с нуля»).
+    if (/Cannot find module '\.\/config\.json'/.test (String ((e && e.message) || e)))
+    {
+        let _hasMin = false;
+        try { _hasMin = require ('fs').existsSync (__dirname + '/config.minimal.json'); } catch (e2) { }
+        earlySetupNote ([
+            'PANDAMIA Bot: не хватает файла config.json -- это первая настройка, одна минута.',
+            '',
+            _hasMin
+                ? ' 1. Скопируй config.minimal.json в config.json (в папке бота: copy config.minimal.json config.json)'
+                : ' 1. Создай config.json (образец -- config.example.json)',
+            ' 2. Впиши в него TOKEN из Discord Developer Portal (вкладка Bot -> Reset Token)',
+            ' 3. Вместо ID_СЕРВЕРА впиши id своего сервера (режим разработчика -> ПКМ по серверу -> Копировать ID)',
+            '',
+            ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+        ]);
+        process.exit (2);
+    }
     try
     {
         const _fs = require ('fs');
@@ -947,6 +984,7 @@ function crashLeaveOrStay ()          // под супервизором сох�
 process.on ('exit', code =>
 {
     consoleRestoreCodePage ();
+    if ($setupHint) return;           // v2.244: была короткая подсказка, что настроить, -- это не сбой
     if (actAsSupervisor) return;      // у няньки свои отчёты: её код 1 -- это не «сбой бота», бот живёт ребёнком
     if (BOT_RUN) botExitNote (code);  // v2.166 -- записка няньке: выхожу сам (код 0) или упал (код не 0)
     if (!code || !BOT_RUN) return;
@@ -1013,6 +1051,43 @@ function autoSuperviseWanted (runAsBot)
     if (!runAsBot) return false;                                  // это консольная команда, а не запуск бота
     if (process.env.PANDAMIA_SUPERVISOR === '1') return false;    // уже под супервизором, второй не нужен
     return process.env.PANDAMIA_NO_SUPERVISOR !== '1';            // хозяин может отключить присмотр
+}
+// v2.244 -- «скачал и запустил»: пока настройка не закончена, не молчаливое падение и не цикл перезапусков,
+// а одна короткая подсказка, что сделать. Проверки -- до запуска супервизора, чтобы он не поднимал бота по кругу.
+if (BOT_RUN)
+{
+    const _tok = String (TOKEN || '').trim ();
+    if (!_tok || _tok.length < 20 || /^(ТВОЙ_|YOUR_)/i.test (_tok))
+    {
+        earlySetupNote ([
+            'PANDAMIA Bot: в config.json не вписан TOKEN -- это шаг 6 установки.',
+            '',
+            ' Открой config.json (Блокнотом) и вставь токен бота в ключ "TOKEN", между кавычками.',
+            ' Токен: Discord Developer Portal -> твоё приложение -> Bot -> Reset Token -> Copy.',
+            '',
+            ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+        ]);
+        process.exit (2);
+    }
+}
+let _depsOk = true;
+try { require.resolve ('discord.js'); } catch (e) { _depsOk = false; }
+if (!_depsOk)
+{
+    const _nd = earlyNodeDir ();
+    const _cmd = _nd ? _nd + '\\npm.cmd ci' : 'npm install';
+    earlySetupNote ([
+        'PANDAMIA Bot: не установлены зависимости (нет папки node_modules) -- это шаг 5 установки.',
+        '',
+        ' Открой командную строку в папке бота (в Проводнике: в адресной строке набери cmd и нажми Enter)',
+        ' и выполни одну команду:',
+        '',
+        '     ' + _cmd,
+        '',
+        ' Нужен интернет, займёт около минуты. Потом запускай снова.',
+        ' Подробно по шагам -- README.md, раздел «Установка с нуля».',
+    ]);
+    process.exit (2);
 }
 if (autoSuperviseWanted (BOT_RUN))
 {
