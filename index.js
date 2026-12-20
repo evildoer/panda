@@ -342,7 +342,8 @@ function earlyOpenGuide ()
     try
     {
         const _fs = require ('fs');
-        const _name = ['1-НАЧНИ-ЗДЕСЬ.html', 'SETUP.html'].find (n => _fs.existsSync (__dirname + '/' + n));
+        const _name = '1-НАЧНИ-ЗДЕСЬ.html';
+        if (!_fs.existsSync (__dirname + '/' + _name)) return '';
         if (!_name) return '';
         $guideOpened = true;
         require ('child_process').spawn ('explorer.exe', [__dirname + '\\' + _name],
