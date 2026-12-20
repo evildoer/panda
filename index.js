@@ -339,15 +339,13 @@ function earlyOpenGuide ()
 {
     // v2.246 -- человек скачал ZIP и не читает README: сами откроем инструкцию с картинками в браузере
     if ($guideOpened || process.platform !== 'win32' || process.env.PANDAMIA_NO_OPEN === '1') return '';
+    const _name = '1-НАЧНИ-ЗДЕСЬ.html';
+    const _path = __dirname + '\\' + _name;
     try
     {
-        const _fs = require ('fs');
-        const _name = '1-НАЧНИ-ЗДЕСЬ.html';
-        if (!_fs.existsSync (__dirname + '/' + _name)) return '';
-        if (!_name) return '';
+        if (!require ('fs').existsSync (_path)) return '';
         $guideOpened = true;
-        require ('child_process').spawn ('explorer.exe', [__dirname + '\\' + _name],
-            { detached: true, stdio: 'ignore' }).unref ();
+        require ('child_process').spawn ('explorer.exe', [_path], { detached: true, stdio: 'ignore' }).unref ();
         return _name;
     }
     catch (e) { return ''; }
