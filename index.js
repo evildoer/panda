@@ -3198,8 +3198,32 @@ if (process.argv.slice (2).some (_a => /^compact$/i.test (_a)))
     try { _code = dbCompactCli (); } catch (e) { console.log ('[compact] ошибка: ' + ((e && e.message) || e)); }
     $cliDone (_code);
 }
+// v2.267: отбивки начала и конца служебной сводки запуска. В длинном логе запуска (база, музыка,
+// сеть, права, конфиг) теперь видно, где он начинается и где кончается; дальше идут живые события.
+let $startupSummaryAt = 0;
+function startupSummaryBanner (phase, ms)
+{
+    const bar = '='.repeat (72);
+    const stamp = '[' + (d()) + '] ';
+    if (phase === 'start')
+    {
+        $startupSummaryAt = Date.now ();
+        console.log (stamp + bar);
+        console.log (stamp + '[bot] ЗАПУСК БОТА -- НАЧАЛО СЛУЖЕБНОЙ СВОДКИ: база, музыка, сеть, права, конфиг');
+        console.log (stamp + '[bot] конец этой сводки -- строка «СВОДКА ЗАПУСКА ЗАКОНЧЕНА» ниже в логе');
+        console.log (stamp + bar);
+        return;
+    }
+    const sec = Math.max (0, Math.round ((Number (ms) || 0) / 1000));
+    console.log (stamp + bar);
+    console.log (stamp + '[bot] СВОДКА ЗАПУСКА ЗАКОНЧЕНА' + (sec ? ' (за ' + sec + ' с)' : '') +
+        ' -- дальше в логе только живые события');
+    console.log (stamp + bar);
+}
+
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
+if (BOT_RUN && !CLI_SELFTEST) startupSummaryBanner ('start');
 if (!CLI_SELFTEST) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
@@ -8560,6 +8584,7 @@ client.on
             // v2.265: ключи в никах проверяю сразу после запуска, не дожидаясь тика 45 с.
             await sweepNicks (server);
         }
+        if (BOT_RUN) startupSummaryBanner ('end', Date.now () - $startupSummaryAt);
         srvEnter ('');
         setInterval
             (
