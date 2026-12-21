@@ -3200,30 +3200,28 @@ if (process.argv.slice (2).some (_a => /^compact$/i.test (_a)))
 }
 // v2.267: отбивки начала и конца служебной сводки запуска. В длинном логе запуска (база, музыка,
 // сеть, права, конфиг) теперь видно, где он начинается и где кончается; дальше идут живые события.
-let $startupSummaryAt = 0;
-function startupSummaryBanner (phase, ms)
+function startupSummaryBanner (phase)
 {
     const bar = '='.repeat (72);
     const stamp = '[' + (d()) + '] ';
+    console.log (stamp + bar);
     if (phase === 'start')
     {
-        $startupSummaryAt = Date.now ();
-        console.log (stamp + bar);
         console.log (stamp + '[bot] ЗАПУСК БОТА -- НАЧАЛО СЛУЖЕБНОЙ СВОДКИ: база, музыка, сеть, права, конфиг');
         console.log (stamp + '[bot] конец этой сводки -- строка «СВОДКА ЗАПУСКА ЗАКОНЧЕНА» ниже в логе');
-        console.log (stamp + bar);
-        return;
     }
-    const sec = Math.max (0, Math.round ((Number (ms) || 0) / 1000));
-    console.log (stamp + bar);
-    console.log (stamp + '[bot] СВОДКА ЗАПУСКА ЗАКОНЧЕНА' + (sec ? ' (за ' + sec + ' с)' : '') +
-        ' -- дальше в логе только живые события');
+    else
+    {
+        const sec = Math.max (0, Math.round (process.uptime ()));
+        console.log (stamp + '[bot] СВОДКА ЗАПУСКА ЗАКОНЧЕНА' + (sec ? ' (за ' + sec + ' с)' : '') +
+            ' -- дальше в логе только живые события');
+    }
     console.log (stamp + bar);
 }
 
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
-if (BOT_RUN && !CLI_SELFTEST) startupSummaryBanner ('start');
+if (BOT_RUN) startupSummaryBanner ('start');
 if (!CLI_SELFTEST) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
@@ -7834,11 +7832,10 @@ function configDriftIssues ()
 // разошлись с исходными, файл не трогается.
 function configLayoutTemplate (exRaw)
 {
-    const lines = exRaw.split (/\r?\n/);
     const root = { entries: [] };
     const stack = [root];
     const keyRe = /^(\s*)"((?:[^"\\]|\\.)*)"\s*:\s*(.*)$/;
-    for (const line of lines)
+    for (const line of exRaw.split (/\r?\n/))
     {
         const t = line.trim ();
         if (!t) continue;
@@ -7847,17 +7844,16 @@ function configLayoutTemplate (exRaw)
         if (!m) continue;
         let key = null;
         try { key = JSON.parse ('"' + m[2] + '"'); } catch (e) { continue; }
-        const rest = m[3].trim ();
-        const ent = { key: key, indent: m[1], kind: /^\{\s*,?$/.test (rest) ? 'object' : 'value', children: null };
+        const ent = { key: key, kind: /^\{\s*,?$/.test (m[3].trim ()) ? 'object' : 'value', children: null };
         stack[stack.length - 1].entries.push (ent);
         if (ent.kind === 'object') { ent.children = { entries: [] }; stack.push (ent.children); }
     }
-    return { root: root };
+    return root;
 }
 
 function configCommentsApply (raw, exRaw)
 {
-    const res = { raw: raw, changed: false, fixed: 0, added: 0, order: false, list: [], error: '' };
+    const res = { raw: raw, changed: false, fixed: 0, added: 0, order: false, list: [] };
     let ex = null, tpl = null, cfg = null;
     try { ex = JSON.parse (exRaw); tpl = configLayoutTemplate (exRaw); cfg = JSON.parse (raw); }
     catch (e) { return res; }
@@ -7868,7 +7864,7 @@ function configCommentsApply (raw, exRaw)
         for (let gi = 0; gi < groups.length; gi++) if (groups[gi].includes (key)) return gi;
         return -1;
     }
-    function renderObj (blocks, closeIndent)
+    function renderBlocks (blocks)
     {
         const lines = [];
         blocks.forEach ((b, i) =>
@@ -7877,8 +7873,11 @@ function configCommentsApply (raw, exRaw)
             const comma = i < blocks.length - 1 ? ',' : '';
             b.lines.forEach ((l, j) => lines.push (l + (j === b.lines.length - 1 ? comma : '')));
         });
-        if (closeIndent !== null && closeIndent !== undefined) lines.push (closeIndent + '}');
         return lines;
+    }
+    function objLines (indent, key, subBlocks)
+    {
+        return [indent + JSON.stringify (key) + ': {', ...renderBlocks (subBlocks), indent + '}'];
     }
     function objBlocks (tplEntries, exObj, cfgObj, level, indent, path)
     {
@@ -7926,20 +7925,13 @@ function configCommentsApply (raw, exRaw)
                 const subEx = exObj && typeof exObj === 'object' ? exObj[key] : null;
                 if (key === 'SERVERS' && path === '' && val && typeof val === 'object' && !Array.isArray (val))
                 {
-                    const lines = [indent + JSON.stringify (key) + ': {'];
-                    for (const l of renderObj (serversLines (val, indent + '  '), null)) lines.push (l);
-                    lines.push (indent + '}');
-                    add (lines, key);
+                    add (objLines (indent, key, serversLines (val, indent + '  ')), key);
                     continue;
                 }
                 if (val && typeof val === 'object' && !Array.isArray (val))
                 {
-                    const childLevel = (path === '' && key === 'MUSIC') ? 'MUSIC' : (level === 'SERVER' ? 'SERVER' : level);
-                    const sub = objBlocks (subTpl, subEx, val, childLevel, indent + '  ', path + key + '.');
-                    const lines = [indent + JSON.stringify (key) + ': {'];
-                    for (const l of renderObj (sub, null)) lines.push (l);
-                    lines.push (indent + '}');
-                    add (lines, key);
+                    const childLevel = level === 'TOP' ? 'MUSIC' : level;
+                    add (objLines (indent, key, objBlocks (subTpl, subEx, val, childLevel, indent + '  ', path + key + '.')), key);
                     continue;
                 }
                 add ([indent + JSON.stringify (key) + ': ' + JSON.stringify (val)], key);
@@ -7949,16 +7941,13 @@ function configCommentsApply (raw, exRaw)
         }
         // Лишние ключи (которых нет в эталоне): не теряю, кладу в конец этого же блока.
         for (const k of Object.keys (cfgObj || {}))
-        {
-            if (used.has (k)) continue;
-            used.add (k);
-            blocks.push ({ blank: false, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (cfgObj[k])] });
-        }
+            if (!used.has (k))
+                blocks.push ({ blank: false, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (cfgObj[k])] });
         return blocks;
     }
     function serversLines (cfgServers, indent)
     {
-        const srvEntry = tpl.root.entries.find (e => e.key === 'SERVERS' && e.kind === 'object');
+        const srvEntry = tpl.entries.find (e => e.key === 'SERVERS' && e.kind === 'object');
         const srvTplAll = srvEntry && srvEntry.children ? srvEntry.children.entries : [];
         const srvId = srvTplAll.find (e => e.kind === 'object');
         const srvTpl = srvId && srvId.children ? srvId.children.entries : [];
@@ -7970,48 +7959,39 @@ function configCommentsApply (raw, exRaw)
             const v = cfgServers[k];
             const isC = /_comment$/.test (k);
             const owner = isC ? k.slice (0, -8) : '';
+            const isObj = !isC && v && typeof v === 'object' && !Array.isArray (v);
             if (isC && cfgServers[owner] && typeof cfgServers[owner] === 'object')
             {
                 blocks.push ({ blank: any, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (v)] });
-                any = true;
                 prevCommentFor = owner;
-                continue;
             }
-            if (!isC && v && typeof v === 'object' && !Array.isArray (v))
+            else if (isObj)
             {
                 const sub = objBlocks (srvTpl, exSrv, v, 'SERVER', indent + '  ', 'SERVERS.' + k + '.');
-                const lines = [indent + JSON.stringify (k) + ': {'];
-                for (const l of renderObj (sub, null)) lines.push (l);
-                lines.push (indent + '}');
-                blocks.push ({ blank: any && prevCommentFor !== k, lines: lines });
-                any = true;
+                blocks.push ({ blank: any && prevCommentFor !== k, lines: objLines (indent, k, sub) });
                 prevCommentFor = '';
-                continue;
             }
-            blocks.push ({ blank: any, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (v)] });
+            else
+            {
+                blocks.push ({ blank: any, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (v)] });
+                prevCommentFor = '';
+            }
             any = true;
-            prevCommentFor = '';
         }
         return blocks;
     }
-    const topBlocks = objBlocks (tpl.root.entries, ex, cfg, 'TOP', '  ', '');
-    const newRaw = ['{', ...renderObj (topBlocks, ''), ''].join (eol);
+    const topBlocks = objBlocks (tpl.entries, ex, cfg, 'TOP', '  ', '');
+    const newRaw = ['{', ...renderBlocks (topBlocks), '}', ''].join (eol);
     if (newRaw === raw) return res;
     // Проверка: все значения, кроме подсказок, должны остаться прежними (порядок ключей не важен).
     const strip = o =>
     {
         if (Array.isArray (o)) return o.map (strip);
-        if (o && typeof o === 'object')
-        {
-            const r = {};
-            for (const k of Object.keys (o).sort ())
-            {
-                if (/_comment$/.test (k) || /^_/.test (k)) continue;
-                r[k] = strip (o[k]);
-            }
-            return r;
-        }
-        return o;
+        if (!o || typeof o !== 'object') return o;
+        const r = {};
+        for (const k of Object.keys (o).sort ())
+            if (!/_comment$/.test (k) && !/^_/.test (k)) r[k] = strip (o[k]);
+        return r;
     };
     const after = JSON.parse (newRaw);
     if (JSON.stringify (strip (cfg)) !== JSON.stringify (strip (after)))
@@ -8021,17 +8001,13 @@ function configCommentsApply (raw, exRaw)
         const seq = [];
         const walk = (v, p) =>
         {
-            if (Array.isArray (v)) { seq.push (p + '[]'); return; }
-            if (v && typeof v === 'object')
+            if (v && typeof v === 'object' && !Array.isArray (v))
             {
                 for (const k of Object.keys (v))
-                {
-                    if (/_comment$/.test (k) || /^_/.test (k)) continue;
-                    walk (v[k], p + k + '.');
-                }
+                    if (!/_comment$/.test (k) && !/^_/.test (k)) walk (v[k], p + k + '.');
                 return;
             }
-            seq.push (p);
+            seq.push (p + (Array.isArray (v) ? '[]' : ''));
         };
         walk (o, '');
         return seq;
@@ -8043,7 +8019,7 @@ function configCommentsApply (raw, exRaw)
 }
 
 // То же для файла: приводит рабочий config.json к виду эталона (порядок, блоки, подсказки;
-// значения не меняет).
+// значения не меняет). Битый JSON не трогаем: configCommentsApply вернёт changed: false.
 function configCommentsSync ()
 {
     const res = { changed: false, fixed: 0, added: 0, order: false, list: [], error: '' };
@@ -8051,11 +8027,7 @@ function configCommentsSync ()
     {
         const exFile = __dirname + '/config.example.json';
         if (!fsMod.existsSync (exFile) || !fsMod.existsSync (CONFIG_PATH)) return res;
-        const exRaw = fsMod.readFileSync (exFile, 'utf8');
-        try { JSON.parse (exRaw); } catch (e) { return res; }
-        const raw = fsMod.readFileSync (CONFIG_PATH, 'utf8');
-        try { JSON.parse (raw); } catch (e) { return res; }     // битый config.json чинит не это
-        const done = configCommentsApply (raw, exRaw);
+        const done = configCommentsApply (fsMod.readFileSync (CONFIG_PATH, 'utf8'), fsMod.readFileSync (exFile, 'utf8'));
         if (!done.changed) return done;
         fsMod.writeFileSync (CONFIG_PATH + '.tmp', done.raw, 'utf8');
         fsMod.renameSync (CONFIG_PATH + '.tmp', CONFIG_PATH);
@@ -8584,7 +8556,7 @@ client.on
             // v2.265: ключи в никах проверяю сразу после запуска, не дожидаясь тика 45 с.
             await sweepNicks (server);
         }
-        if (BOT_RUN) startupSummaryBanner ('end', Date.now () - $startupSummaryAt);
+        if (BOT_RUN) startupSummaryBanner ('end');
         srvEnter ('');
         setInterval
             (
@@ -17175,7 +17147,7 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
             _servers++;
             const _lines = [];
             const _inVoice = new Set ();
-            let _checked = 0, _add = 0, _fix = 0, _rem = 0, _out = 0, _outKnown = false, _all = null;
+            let _checked = 0, _add = 0, _fix = 0, _rem = 0, _out = 0, _all = null;
             for (const _vs of _guild.voiceStates.cache.values ())
             {
                 if (_cli.user && _vs.id === _cli.user.id) continue;
@@ -17222,7 +17194,6 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
                     _after = _data[_data.length - 1].user.id;
                     if (_data.length < 1000) break;
                 }
-                _outKnown = true;
             }
             catch (e) { _all = null; }
             if (!_all)
@@ -17230,8 +17201,7 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
             else
                 for (const _raw of _all.values ())
                 {
-                    const _id = _raw.user && _raw.user.id;
-                    if (!_id || _inVoice.has (_id) || _raw.user.bot) continue;
+                    if (_inVoice.has (_raw.user.id) || _raw.user.bot) continue;
                     const _nick = _raw.nick || _raw.user.username || '';
                     const _new = nickWithoutTag (_srv, _nick);
                     if (_new === _nick) continue;
@@ -17241,7 +17211,7 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
                 }
             console.log ('[nickcheck] сервер «' + _name + '»: tag_add ' + (tagEnabled (_srv) ? 'включён' : 'выключен') +
                 ', ключ «' + _tag + '», в голосе ' + _checked +
-                (_outKnown ? ', всего участников ' + _all.size : ''));
+                (_all ? ', всего участников ' + _all.size : ''));
             for (const _l of _lines) console.log ('[nickcheck]   ' + _l);
             console.log ('[nickcheck]   итог: ' + (_lines.length
                 ? 'выдал бы ' + _add + ', поправил бы ' + _fix + ', снял бы ' + (_rem + _out) + ' (из них вне голоса ' + _out + ')'
