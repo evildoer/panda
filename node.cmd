@@ -32,6 +32,24 @@ for /f "delims=" %%E in ('dir /b /ad "%~dp0node-v*-win-x64" 2^>nul') do if exist
 if defined NDIR set "NEXE=%NDIR%\node.exe"
 if not defined NEXE set "NEXE=node.exe"
 if defined NDIR set "PATH=%NDIR%;%PATH%"
+rem v2.250 -- нет node_modules: node.cmd сам ставит зависимости (npm ci встроенным Node) в этом же окне
+if exist "%~dp0node_modules\" goto run
+if not exist "%~dp0package-lock.json" goto run
+set "NPMCMD=%~dp0npm.cmd"
+if defined NDIR if exist "%NDIR%\npm.cmd" set "NPMCMD=%NDIR%\npm.cmd"
+if not exist "%NPMCMD%" goto run
+echo [node] node_modules not found -- installing dependencies (npm ci), internet needed, about a minute...
+pushd "%~dp0"
+call "%NPMCMD%" ci
+set "NDEPS=%errorlevel%"
+popd
+if not "%NDEPS%"=="0" goto npmfail
+echo [node] dependencies installed -- continue.
+goto run
+:npmfail
+echo [node] npm ci failed. Check the internet connection, then run node.cmd again.
+endlocal & exit /b 1
+:run
 "%NEXE%" %*
 endlocal & exit /b %errorlevel%
 
