@@ -7747,7 +7747,8 @@ function configDriftIssues ()
     if (!_fs.existsSync (_exFile)) return [];
     let _ex = null;
     try { _ex = JSON.parse (_fs.readFileSync (_exFile, 'utf8')); } catch (e) { return []; }
-    const _cfg = require ('./config.json');
+    let _cfg = null;
+    try { _cfg = JSON.parse (_fs.readFileSync (_path.join (__dirname, 'config.json'), 'utf8')); } catch (e) { return []; }
     const _srvEx = (_ex.SERVERS || {})['ID_СЕРВЕРА'] || {};
     const _isKey = _k => !/_comment$/.test (_k) && !/^_/.test (_k);
     const _count = _o => Object.keys (_o || {}).filter (_isKey).length;
@@ -7798,6 +7799,133 @@ function configDriftIssues ()
         (_srvBits.length ? ', у серверов ' + _srvBits.join (' и ') + ' (в примере ' + _count (_srvEx) + ')' : '') +
         '; чего в файле нет -- бот берёт из значений по умолчанию, а полный список ключей с пояснениями лежит в config.example.json');
     return out;
+}
+
+// v2.264: подсказки (_comment) в рабочем config.json -- по эталону config.example.json при каждом запуске бота.
+// Правятся ТОЛЬКО подсказки: значения, порядок ключей и формат файла остаются как были. Если подсказки
+// к ключу нет, а в примере она есть, -- добавляется перед ключом. Если после правки значения разошлись
+// с исходными, файл не трогается.
+function configCommentsApply (raw, ex)
+{
+    const eol = raw.includes ('\r\n') ? '\r\n' : '\n';
+    const lines = raw.split (/\r?\n/);
+    const stack = [];
+    const out = [];
+    const res = { raw: raw, changed: false, fixed: 0, added: 0, list: [] };
+    const exObjFor = st =>
+    {
+        if (!st.length) return ex;
+        if (st.length === 1 && st[0] === 'MUSIC') return ex.MUSIC || null;
+        if (st.length === 1 && st[0] === 'SERVERS') return ex.SERVERS || null;
+        if (st.length === 2 && st[0] === 'SERVERS') return (ex.SERVERS || {})['ID_СЕРВЕРА'] || null;
+        let o = ex;
+        for (const k of st) { if (!o || typeof o !== 'object') return null; o = o[k]; }
+        return (o && typeof o === 'object') ? o : null;
+    };
+    const keyRe = /^(\s*)"((?:[^"\\]|\\.)*)"\s*:\s*(.*)$/;
+    for (const line of lines)
+    {
+        const trimmed = line.trim ();
+        if (/^\}/.test (trimmed))
+        {
+            stack.pop ();
+            out.push (line);
+            continue;
+        }
+        const m = line.match (keyRe);
+        if (!m)
+        {
+            out.push (line);
+            continue;
+        }
+        const indent = m[1];
+        let key = null;
+        try { key = JSON.parse ('"' + m[2] + '"'); } catch (e) { key = null; }
+        if (key === null) { out.push (line); continue; }
+        const rest = m[3];
+        const comma = trimmed.endsWith (',') ? ',' : '';
+        const obj = exObjFor (stack);
+        const where = (stack.join ('.') ? stack.join ('.') + '.' : '');
+        const srvLayer = stack.length === 1 && stack[0] === 'SERVERS';
+        if (/_comment$/.test (key))
+        {
+            if (!srvLayer && obj && typeof obj[key] === 'string')
+            {
+                const want = indent + JSON.stringify (key) + ': ' + JSON.stringify (obj[key]) + comma;
+                if (want !== line)
+                {
+                    res.fixed++; res.changed = true; res.list.push (where + key);
+                    out.push (want);
+                }
+                else out.push (line);
+            }
+            else out.push (line);
+            continue;
+        }
+        if (!/^_/.test (key) && obj)
+        {
+            const ckey = key + '_comment';
+            if (typeof obj[ckey] === 'string')
+            {
+                let pi = out.length - 1;
+                while (pi >= 0 && out[pi].trim () === '') pi--;
+                let prevKey = null;
+                const pm = pi >= 0 ? out[pi].match (keyRe) : null;
+                if (pm) { try { prevKey = JSON.parse ('"' + pm[2] + '"'); } catch (e2) { } }
+                if (prevKey !== ckey)
+                {
+                    res.added++; res.changed = true; res.list.push (where + ckey);
+                    out.push (indent + JSON.stringify (ckey) + ': ' + JSON.stringify (obj[ckey]) + ',');
+                }
+            }
+        }
+        out.push (line);
+        if (/^\s*\{/.test (rest)) stack.push (key);
+    }
+    if (!res.changed) return res;
+    res.raw = out.join (eol);
+    // Проверка: всё, кроме подсказок, должно остаться прежним.
+    const before = JSON.parse (raw), after = JSON.parse (res.raw);
+    const strip = o =>
+    {
+        if (Array.isArray (o)) return o.map (strip);
+        if (o && typeof o === 'object')
+        {
+            const r = {};
+            for (const k of Object.keys (o)) { if (/_comment$/.test (k)) continue; r[k] = strip (o[k]); }
+            return r;
+        }
+        return o;
+    };
+    if (JSON.stringify (strip (before)) !== JSON.stringify (strip (after)))
+        throw new Error ('после правки подсказок значения разошлись -- файл не тронут');
+    return res;
+}
+
+// То же для файла: правит рабочий config.json, если подсказки разошлись с эталоном.
+function configCommentsSync ()
+{
+    const res = { changed: false, fixed: 0, added: 0, list: [], error: '' };
+    try
+    {
+        const exFile = __dirname + '/config.example.json';
+        if (!fsMod.existsSync (exFile) || !fsMod.existsSync (CONFIG_PATH)) return res;
+        let ex = null;
+        try { ex = JSON.parse (fsMod.readFileSync (exFile, 'utf8')); } catch (e) { return res; }
+        const raw = fsMod.readFileSync (CONFIG_PATH, 'utf8');
+        try { JSON.parse (raw); } catch (e) { return res; }     // битый config.json чинит не это
+        const done = configCommentsApply (raw, ex);
+        if (!done.changed) return done;
+        fsMod.writeFileSync (CONFIG_PATH + '.tmp', done.raw, 'utf8');
+        fsMod.renameSync (CONFIG_PATH + '.tmp', CONFIG_PATH);
+        return done;
+    }
+    catch (e)
+    {
+        res.changed = false;
+        res.error = String ((e && e.message) || e);
+        return res;
+    }
 }
 
 const CONFIG_ORDER = {
@@ -11224,6 +11352,19 @@ async function runSelfTest ()
                         if (prevGuild === undefined) client.guilds.cache.delete (SRV);
                         else client.guilds.cache.set (SRV, prevGuild);
                     }
+                }
+                {
+                    // v2.264: подсказки в config.json при запуске -- по эталону, значения не меняются.
+                    const exTiny = { A_comment: 'эталон A', B_comment: 'эталон B', B: { C_comment: 'подсказка C' } };
+                    const rawTiny = '{\n  "A_comment": "старая",\n  "A": 1,\n\n  "B": {\n    "C": 2\n  }\n}\n';
+                    const doneTiny = configCommentsApply (rawTiny, exTiny);
+                    const objTiny = JSON.parse (doneTiny.raw);
+                    selfCheck ('config: подсказки заменены эталоном и недостающие добавлены, значения целы',
+                        doneTiny.fixed === 1 && doneTiny.added === 2 &&
+                        objTiny.A_comment === 'эталон A' && objTiny.B_comment === 'эталон B' &&
+                        objTiny.B.C_comment === 'подсказка C' && objTiny.A === 1 && objTiny.B.C === 2);
+                    const doneSame = configCommentsApply (doneTiny.raw, exTiny);
+                    selfCheck ('config: когда подсказки уже по эталону -- файл не трогаем', doneSame.changed === false);
                 }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
@@ -24861,6 +25002,17 @@ client.once ('clientReady', () => registerMusicCommands ());
 
 for (const _cfgIssue of configSanityIssues ())
     console.log ('[' + (d()) + '] [config] ' + _cfgIssue);
+
+if (BOT_RUN)
+{
+    const _cfgSync = configCommentsSync ();
+    if (_cfgSync.error)
+        console.log ('[' + (d()) + '] [config] подсказки в config.json не поправил: ' + _cfgSync.error);
+    else if (_cfgSync.changed)
+        console.log ('[' + (d()) + '] [config] подсказки в config.json приведены к config.example.json: исправлено ' +
+            _cfgSync.fixed + ', добавлено ' + _cfgSync.added + ' -- ' + _cfgSync.list.slice (0, 8).join (', ') +
+            (_cfgSync.list.length > 8 ? ', ...и ещё ' + (_cfgSync.list.length - 8) : ''));
+}
 
 for (const _cfgDrift of (BOT_RUN ? configDriftIssues () : []))
     console.log ('[' + (d()) + '] [config] ' + _cfgDrift);
