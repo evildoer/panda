@@ -4804,7 +4804,7 @@ async function modNick (server, member)
                 : null;
             if (voiceOwner && hasOwnerRights (voiceOwner.allow))
             {
-                if (!nick.startsWith (tag))
+                if (!nickHasTag (server, nick))
                 {
                     const nickNew = nickWithTag (server, nickWithoutTag (server, nick));
                     console.log ('[' + (d()) + '] [nick] выдал ключ ' + tag + ' ' + uuu (member) + ' в канале «' + member.voice.channel.name + '»' +
@@ -7163,11 +7163,13 @@ async function sweepNicks (server)
         if (!tag) return;
         let states = guild.voiceStates.cache;
         let checked = 0, added = 0, removed = 0;
+        const inVoice = new Set ();
         for (let vs of states.values ())
         {
-            if (vs.id === client.user.id) continue;
+            if (client.user && vs.id === client.user.id) continue;
             const channel = vs.channel || client.channels.cache.get (vs.channelId);
             if (!channel) continue;
+            inVoice.add (vs.id);
             const ow = channel.permissionOverwrites.cache.get (vs.id);
             const hasRights = hasOwnerRights (ow && ow.allow);
             let base = vs.member || guild.members.cache.get (vs.id);
@@ -7176,14 +7178,18 @@ async function sweepNicks (server)
             checked++;
             const wantTag = hasRights && !isStaff (server, base);
             const known = $nickSet[server] ? $nickSet[server].get (vs.id) : undefined;
-            if (known === wantTag) continue;
+            // v2.257: смотрю на ник в кэше, а не только на пометку: ключ, поставленный рукой,
+            // пометка «ключа нет» прятать не должна. Совпало -- Discord зря не дёргаю.
+            const nickSeen = !!(base && !base.partial && base.user);
+            const seenNick = nickSeen ? (base.nickname || base.user.username || '') : '';
+            if (nickSeen ? nickHasTag (server, seenNick) === wantTag : known === wantTag) continue;
             let member = await guild.members.fetch ({user: vs.id, force: true}).catch (() => null);
             const fresh = !!member;
             if (!member) member = base;
             if (!member || member.user.bot) continue;
             let nick = member.nickname || member.user.username;
-            let hasTag = nick.startsWith (tag);
-            if (!fresh && known !== undefined) hasTag = known;
+            let hasTag = nickHasTag (server, nick);
+            if (!fresh && !nickSeen && known !== undefined) hasTag = known;
             if (hasTag === wantTag) { nickSetMark (server, vs.id, hasTag); continue; }
             const who = uuu (member);
             if (wantTag)
@@ -7202,6 +7208,19 @@ async function sweepNicks (server)
                     .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (isStaff (server, member) ? '(staff) ' : '(sweep) ') + who); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + who + ': ' + e.message));
             }
+        }
+        // v2.257: ключ положен только тому, кто СИДИТ в канале, где он владелец. Кто вне
+        // голосового (вышел, пока бота не было, или канал пропал), ключ не положен -- снимаю.
+        for (const member of guild.members.cache.values ())
+        {
+            if (!member || member.partial || !member.user || member.user.bot) continue;
+            if (inVoice.has (member.id)) continue;
+            const nick = member.nickname || member.user.username;
+            const nickNew = nickWithoutTag (server, nick);
+            if (nickNew === nick) continue;
+            await setNickLogged (member, nickNew, server)
+                .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (вне голоса) ' + uuu (member)); })
+                .catch (e => console.error ('[nick][sweep] ошибка для ' + uuu (member) + ': ' + e.message));
         }
         if (DEBUG && checked > 0 && (added > 0 || removed > 0))
             console.log ('[' + (d()) + '] [nick][sweep] проверено ' + checked + ' в голосе: выдал ключей ' + added + ', снял ' + removed);
@@ -7336,16 +7355,9 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     if (member.voice.channelId === lobbyId)
         await member.voice.setChannel (created.id)
             .catch (e => console.error ('[room] ошибка перевода: ' + e.message));
-    const roomTag = tagOf (server);
-    if (roomTag && tagEnabled (server) && !isStaff (server, member))
-    {
-        let nick = member.nickname || member.user.username;
-        const roomNickNew = nickWithTag (server, nickWithoutTag (server, nick));
-        if (roomNickNew !== nick)
-            await setNickLogged (member, roomNickNew, server)
-                .then (() => console.log ('[' + (d()) + '] [nick] выдал ключ ' + roomTag + ' (комната) ' + uuu (member)))
-                .catch (e => console.error ('[room] ошибка смены ника: ' + e.message));
-    }
+    // v2.257: ключ ставит только общий порядок modNick -- и только если человек уже сидит
+    // в канале, где он владелец (переезд в новую комнату тоже зовёт modNick из voiceStateUpdate).
+    await modNick (server, member).catch (console.error);
     await personalRoomSweep (server);
 }
 
@@ -10910,6 +10922,90 @@ async function runSelfTest ()
                 setSrv ({ tag_add: true, tag: '' });
                 selfCheck ('ключ: пустой tag -- ничего не снимается',
                     nickWithoutTag (SRV, '🔑Вася') === '🔑Вася');
+                {
+                    // v2.257: ключ -- только пока человек СИДИТ в канале, где он владелец.
+                    setSrv ({ tag_add: true });
+                    const ownCh = { id: 'roomA', name: 'Своя', permissionOverwrites: { cache: new Map ([
+                        ['u1', { type: 1, allow: perm ('ManageChannels') }]]) } };
+                    const alienCh = { id: 'roomB', name: 'Чужая', permissionOverwrites: { cache: new Map ([
+                        ['r1', { type: 0, allow: perm ('ManageChannels') }]]) } };
+                    const mkNickMember = (id, nick, channel) =>
+                    {
+                        const m = { id, partial: false, nickname: nick, calls: [],
+                            user: { id, username: id, bot: false }, roles: { cache: new Map () },
+                            voice: { channel: channel || null, channelId: channel ? channel.id : null } };
+                        m.setNickname = async v => { m.calls.push (v); m.nickname = v; };
+                        return m;
+                    };
+                    const mVasya = mkNickMember ('u1', 'Вася', ownCh);
+                    await modNick (SRV, mVasya);
+                    selfCheck ('ключ: владелец сидит в своём канале -- ключ ставится',
+                        mVasya.nickname === TAG_DEFAULT + 'Вася' && mVasya.calls.length === 1, mVasya.nickname);
+                    await modNick (SRV, mVasya);
+                    selfCheck ('ключ: владелец в своём канале с ключом -- ник не трогаем', mVasya.calls.length === 1);
+                    mVasya.voice.channel = alienCh; mVasya.voice.channelId = alienCh.id;
+                    await modNick (SRV, mVasya);
+                    selfCheck ('ключ: переход в канал, где не владелец, -- ключ снимается',
+                        mVasya.nickname === 'Вася', mVasya.nickname);
+                    mVasya.voice.channel = ownCh; mVasya.voice.channelId = ownCh.id;
+                    await modNick (SRV, mVasya);
+                    selfCheck ('ключ: возврат в свой канал -- ключ снова ставится',
+                        mVasya.nickname === TAG_DEFAULT + 'Вася', mVasya.nickname);
+                    mVasya.voice.channel = null; mVasya.voice.channelId = null;
+                    await modNick (SRV, mVasya);
+                    selfCheck ('ключ: выход из канала -- ключ снимается', mVasya.nickname === 'Вася', mVasya.nickname);
+                    const mAlien = mkNickMember ('u2', TAG_DEFAULT + 'Гость', alienCh);
+                    await modNick (SRV, mAlien);
+                    selfCheck ('ключ: в чужом канале (право только у роли) -- ключ снимается',
+                        mAlien.nickname === 'Гость', mAlien.nickname);
+                    const mOut = mkNickMember ('u3', TAG_DEFAULT + 'Вне', null);
+                    await modNick (SRV, mOut);
+                    selfCheck ('ключ: вне голосового канала -- ключ снимается', mOut.nickname === 'Вне', mOut.nickname);
+                    const mSteam = mkNickMember ('u4', 'Мод', ownCh);
+                    mSteam.roles.cache.set ('adm1', {});
+                    setSrv ({ tag_add: true, role_admin: 'adm1' });
+                    await modNick (SRV, mSteam);
+                    selfCheck ('ключ: staff в своём канале -- ключа нет',
+                        mSteam.nickname === 'Мод' && mSteam.calls.length === 0, mSteam.nickname);
+                }
+                {
+                    // v2.257: уборка снимает ключ у того, кто вне голосового канала, и не трогает
+                    // того, кто сидит в своём канале.
+                    setSrv ({ tag_add: true });
+                    const ownCh = { id: 'roomA', name: 'Своя', permissionOverwrites: { cache: new Map ([
+                        ['u2', { type: 1, allow: perm ('ManageChannels') }]]) } };
+                    const mkSweepMember = (id, nick) =>
+                    {
+                        const m = { id, partial: false, nickname: nick, calls: [],
+                            user: { id, username: id, bot: false }, roles: { cache: new Map () } };
+                        m.setNickname = async v => { m.calls.push (v); m.nickname = v; };
+                        return m;
+                    };
+                    const mIn = mkSweepMember ('u2', TAG_DEFAULT + 'В голосе');
+                    const mStale = mkSweepMember ('u1', TAG_DEFAULT + 'Забытый');
+                    const mClean = mkSweepMember ('u3', 'Без ключа');
+                    const fakeGuild = {
+                        voiceStates: { cache: new Map ([['u2', { id: 'u2', channelId: 'roomA', channel: ownCh, member: mIn }]]) },
+                        members: { cache: new Map ([['u1', mStale], ['u2', mIn], ['u3', mClean]]),
+                            fetch: async () => { throw new Error ('лишний запрос к Discord'); } },
+                    };
+                    const prevGuild = client.guilds.cache.get (SRV);
+                    client.guilds.cache.set (SRV, fakeGuild);
+                    try
+                    {
+                        await sweepNicks (SRV);
+                        selfCheck ('уборка ключа: вне голоса ключ снимается', mStale.nickname === 'Забытый', mStale.nickname);
+                        selfCheck ('уборка ключа: в своём канале ключ остаётся и ник не трогаем',
+                            mIn.nickname === TAG_DEFAULT + 'В голосе' && mIn.calls.length === 0, mIn.nickname);
+                        selfCheck ('уборка ключа: без ключа ник не трогаем',
+                            mClean.calls.length === 0 && mClean.nickname === 'Без ключа');
+                    }
+                    finally
+                    {
+                        if (prevGuild === undefined) client.guilds.cache.delete (SRV);
+                        else client.guilds.cache.set (SRV, prevGuild);
+                    }
+                }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
             finally
