@@ -16627,6 +16627,13 @@ const MEDIA_HEAL_MAX_N = 3;                     // за одну беду пер
 const MEDIA_WARN_GAP_MS = 30 * 60 * 1000;       // письмо владельцу -- не чаще раза в 30 минут
 const MEDIA_COUNTER_START = 0x80000000;         // свой счётчик: у библиотеки он идёт с нуля -- не пересекутся
 const MEDIA_PROBE_PROOF = 24;                   // столько замеров без единого ответа -- значит, такой пинг тут не отвечает
+// v2.253 -- голос может застрять на входе: соединение создано, а готовым (Ready) так и не стало (например,
+// после обрыва сети вход не завершился). Раньше сторожа это пропускали: плеер «играет», ffmpeg работает,
+// бот сидит в канале, а звук до слушателей не доходит. Теперь застрявший вход пересобираю сам.
+const VOICE_STUCK_MS = 25 * 1000;               // столько вход в голос не готов -- уже застрял
+const VOICE_STUCK_GAP_MS = 30 * 1000;           // первая пауза между пересборками (дальше вдвое больше)
+const VOICE_STUCK_MAX_GAP_MS = 5 * 60 * 1000;   // но не реже раза в 5 минут
+const VOICE_STUCK_WARN_GAP_MS = 30 * 60 * 1000; // письмо владельцу -- не чаще раза в 30 минут
 let mediaProbeOk = 0, mediaProbeTries = 0, mediaWatchOff = false;   // предохранитель: без доказанного ответа ничего не делаю
 
 function mediaProbeState (m, now)               // мое состояние сторожа: живёт даже там, где медиа-замер не отвечает
@@ -16760,7 +16767,11 @@ function mediaReconnect (g)
     try { destroyMusic (g, { unexpected: true, who: 'сторож голоса' }); }   // как при обрыве: место в треке и счёт целы
     catch (e) { }
     if (ch && guild) { try { startRestored (g, ch, guild); } catch (e) { } }   // назад сразу, без 15-секундного ожидания
-    if (m.connection) m.netWait = null;
+    if (m.connection)
+    {
+        m.netWait = null;
+        m.selfLeftAt = Date.now ();        // v2.253: свой выход-вход не должен выглядеть как «вытащили из канала»
+    }
 }
 
 function mediaWatchRun (now)
@@ -16769,9 +16780,36 @@ function mediaWatchRun (now)
     {
         srvEnter (g);
         const m = $music[g];
-        if (!m || !m.connection || !m.current || m.leaving || voiceRealBusy) continue;
+        if (!m || !m.connection || m.leaving || voiceRealBusy) continue;
         const st = m.connection.state;
-        if (!st || st.status !== VoiceConnectionStatus.Ready) continue;
+        if (!st || st.status !== VoiceConnectionStatus.Ready)
+        {
+            // v2.253 -- вход в голос застрял (нет Ready): плеер «играет», а звук до слушателей не доходит.
+            if (!m.notReadySince) m.notReadySince = now;
+            const notReadyMs = now - m.notReadySince;
+            const gap = Math.min (VOICE_STUCK_GAP_MS * Math.pow (2, Math.min (4, m.stuckHeals || 0)), VOICE_STUCK_MAX_GAP_MS);
+            if (notReadyMs >= VOICE_STUCK_MS && (now - (m.stuckHealAt || 0)) >= gap)
+            {
+                m.stuckHealAt = now;
+                m.stuckHeals = (m.stuckHeals || 0) + 1;
+                const where = voiceJoinStage (st && st.status) || ('состояние: ' + ((st && st.status) || 'нет соединения'));
+                console.error ('[' + (d()) + '] [music] голос застрял на входе (' + where + ') уже ' +
+                    Math.round (notReadyMs / 1000) + ' с -- звук не доходит до слушателей; пересобираю ' +
+                    'подключение сам (попытка ' + m.stuckHeals + '), очередь и место в треке помню');
+                if ((now - (m.stuckWarnAt || 0)) >= VOICE_STUCK_WARN_GAP_MS)
+                {
+                    m.stuckWarnAt = now;
+                    notifyHoster ('⚠️ **Голос застрял на входе** (' + where + ').\n' +
+                        'Плеер считал, что музыка идёт, а слушатели её не слышали. Пересобираю голосовое ' +
+                        'подключение сам -- очередь и место в треке помню.').catch (() => { });
+                }
+                mediaReconnect (g);
+            }
+            continue;
+        }
+        m.notReadySince = 0;
+        m.stuckHeals = 0;
+        if (!m.current) continue;
         const v = mediaProbeState (m, now);
         mediaProbeUdp (m, now, v);
         if (!mediaProbeOk && mediaProbeTries >= MEDIA_PROBE_PROOF && !mediaWatchOff)
@@ -22221,6 +22259,7 @@ function joinVoiceNow (guildId, voiceChannel, guild, reason = '')
         }
         console.log ('[' + (d()) + '] [music] подключился к «' + voiceChannel.name + '»');
         m.since = Date.now ();
+        m.notReadySince = 0;                   // v2.253: новый вход -- новый срок ожидания готовности
         m.leaving = false;
         m.pending = false;
         m.leftByUser = false;
