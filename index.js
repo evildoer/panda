@@ -1097,7 +1097,7 @@ if (!_depsOk)
     const _nd = earlyNodeDir ();
     const _cmd = _nd ? _nd + '\\npm.cmd ci' : 'npm install';
     earlySetupNote ([
-        'PANDAMIA Bot: не установлены зависимости (нет папки node_modules).',
+        'PANDAMIA Bot: не установлены зависимости (нет папки node_modules или она неполная).',
         '',
         ' Запусти node.cmd в папке бота (двойной клик) -- он сам поставит зависимости',
         ' (нужен интернет, около минуты) и запустит бота.',
