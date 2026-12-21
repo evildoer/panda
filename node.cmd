@@ -18,12 +18,10 @@ rem  нужен Node >= 22, а системный бывает старым; native-модули
 rem  в node_modules собраны именно под неё). Вне этой папки
 rem  работает обычный системный node.
 rem
-rem  Окно переводится в UTF-8 (chcp 65001): без этого русский
-rem  текст бота в консоли выводится мусором.
-rem
-rem  Текст комментариев -- по-русски в OEM-кодировке (CP866),
-rem  а рабочие строки -- только ASCII: cmd под UTF-8 спотыкается
-rem  на не-ASCII в командах (проверено на этой самой правке).
+rem  Кодировки: комментарии и сообщения -- по-русски в CP866,
+rem  команды -- только ASCII. Свои сообщения печатаем при chcp 866
+rem  (в UTF-8-консоли CP866 был бы мусором), а бот и npm работают
+rem  при chcp 65001 (иначе русский текст бота -- мусор).
 rem ============================================================
 if /i "%~1"=="APP" goto app
 if "%~1"=="" (cmd /K call "%~f0" APP & exit /b)
@@ -48,17 +46,28 @@ if not exist "%~dp0package-lock.json" exit /b 0
 set "NPMCMD="
 if defined NDIR if exist "%NDIR%\npm.cmd" set "NPMCMD=%NDIR%\npm.cmd"
 if not defined NPMCMD goto deps_nonpm
-echo [node] first run: installing dependencies (npm ci) -- internet needed, about a minute...
-call "%NPMCMD%" ci --prefix "%~dp0."
+chcp 866 >nul 2>&1
+echo.
+echo [node] Первый запуск: ставлю программы, которые нужны боту (npm ci).
+echo [node] Нужен интернет. Это займёт около минуты, окно не закрывай.
+echo.
+call "%NPMCMD%" ci --prefix "%~dp0." --no-audit --no-fund
 if errorlevel 1 goto deps_fail
-echo [node] dependencies installed.
+echo.
+echo [node] Готово: программы установлены.
+chcp 65001 >nul 2>&1
 exit /b 0
-:deps_nonpm
-echo [node] cannot install dependencies: bundled Node folder (node-v*-win-x64) is missing.
-echo [node] unpack the ZIP again with all files and run node.cmd.
-exit /b 1
 :deps_fail
-echo [node] npm ci failed -- check the internet connection, then run node.cmd again.
+echo.
+echo [node] Не получилось поставить программы. Чаще всего это нет интернета.
+echo [node] Проверь интернет и запусти node.cmd ещё раз (двойной клик по нему).
+chcp 65001 >nul 2>&1
+exit /b 1
+:deps_nonpm
+chcp 866 >nul 2>&1
+echo [node] В папке бота нет встроенного Node (папки node-v*-win-x64).
+echo [node] Скачай ZIP с ботом заново, распакуй целиком и запусти node.cmd.
+chcp 65001 >nul 2>&1
 exit /b 1
 
 :app
@@ -67,14 +76,19 @@ set "NDIR="
 for /f "delims=" %%E in ('dir /b /ad "%~dp0node-v*-win-x64" 2^>nul') do if exist "%~dp0%%E\node.exe" if not defined NDIR set "NDIR=%~dp0%%E"
 if defined NDIR set "PATH=%NDIR%;%PATH%"
 rem v2.247: no parenthesized block around %NDIR% -- a path with "(" or ")" (e.g. "panda-main (1)") breaks cmd parsing inside ( ... )
-if defined NDIR echo [node] bundled Node: %NDIR%
-if not defined NDIR echo [node] bundled Node not found -- using system node
+chcp 866 >nul 2>&1
+if defined NDIR echo [node] Встроенный Node: %NDIR%
+if not defined NDIR echo [node] Встроенный Node не найден -- запускаю системный node
 title PANDAMIA BOT
 pushd "%~dp0"
 call "%~dp0node.cmd" DEPS
 if errorlevel 1 (popd & exit /b 1)
-echo [%DATE% %TIME%] --- BOT STARTED. Stop: Ctrl+C, then Y. Start again: node . ---
+chcp 866 >nul 2>&1
+echo [%DATE% %TIME%] --- БОТ ЗАПУЩЕН. Остановить: Ctrl+C, затем Y. Запустить снова: node . ---
+chcp 65001 >nul 2>&1
 call "%~dp0node.cmd" .
-echo [%DATE% %TIME%] --- BOT STOPPED. Start again: node . ; close window: exit ---
+chcp 866 >nul 2>&1
+echo [%DATE% %TIME%] --- БОТ ОСТАНОВЛЕН. Запустить снова: node . ; закрыть окно: exit ---
+chcp 65001 >nul 2>&1
 popd
 exit /b
