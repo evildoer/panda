@@ -4602,9 +4602,9 @@ async function catchUpOwnerRights (server, member = null, onlyChannel = null, op
                     : (patch.ManageRoles === null || patch.MoveMembers === null)
                         ? 'снял лишние ManageRoles и MoveMembers'
                         : 'добавил MuteMembers и DeafenMembers';
-                console.log ('[' + (d()) + '] [владелец] догнал права: ' + who + ' в «' + code (cc (ch)) + '» -- ' + what);
+                console.log ('[' + (d()) + '] [owner] догнал права: ' + who + ' в «' + code (cc (ch)) + '» -- ' + what);
             }
-            catch (e) { console.error ('[владелец] догнать права в «' + ch.name + '» не вышло: ' + e.message); }
+            catch (e) { console.error ('[owner] догнать права в «' + ch.name + '» не вышло: ' + e.message); }
         }
     }
     return fixed;
@@ -5014,7 +5014,7 @@ var bitrate = 64;
                             )
                             .catch (console.error);
                             logChannelOwnerRights (server, newChannel, owner, false);
-                            console.log ('[' + (d()) + '] [владелец] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
+                            console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
                         }
                     )
                     .catch (e => console.error ('[channelUpdate] ошибка прав канала: ' + e.message));
@@ -5035,7 +5035,7 @@ client.on ('channelDelete', async (channel) =>
         for (const owner of owners.values ())
         {
             logChannelOwnerRights (server, channel, owner, true, true);
-            console.log ('[' + (d()) + '] [владелец] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» (удаление канала)');
+            console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» (удаление канала)');
         }
     }
 });
@@ -5104,7 +5104,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                                 if (freshOwner)
                                 {
                                     logChannelOwnerRights (server, newChannel, member, false);
-                                    console.log ('[' + (d()) + '] [владелец] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
+                                    console.log ('[' + (d()) + '] [owner] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
                                 }
                             }
                         )
@@ -5118,7 +5118,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                         )
                         .catch (console.error);
                         logChannelOwnerRights (server, newChannel, member, false);
-                        console.log ('[' + (d()) + '] [владелец] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
+                        console.log ('[' + (d()) + '] [owner] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
                     }
                 }
                 else
@@ -5127,7 +5127,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     {
                         const lostOwner = oldOwners.get (id);
                         logChannelOwnerRights (server, newChannel, lostOwner, true);
-                        console.log ('[' + (d()) + '] [владелец] ' + uuu (lostOwner) + ' лишился прав в канале «' + newChannel.name + '»');
+                        console.log ('[' + (d()) + '] [owner] ' + uuu (lostOwner) + ' лишился прав в канале «' + newChannel.name + '»');
                     }
                     modNick
                     (
