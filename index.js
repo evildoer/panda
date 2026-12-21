@@ -4754,16 +4754,12 @@ function nickWithTag (server, nick)
 }
 function nickWithoutTag (server, nick)
 {
-    // v2.254: снимаю с начала ника ВСЕ ключики разом (и свой tag, и стандартный 🔑), а не по два за проход
+    // v2.254: снимаю с начала ника ВСЕ копии ключа разом, а не по две за проход
+    // v2.255: ключ один -- свой tag сервера, а если он не задан, то стандартный 🔑 (пустой tag -- не снимаю ничего)
     const tag = tagOf (server);
-    const keys = (tag && tag !== TAG_DEFAULT ? [tag, TAG_DEFAULT] : [tag || TAG_DEFAULT]).filter (p => !!p);
     let s = String (nick === undefined || nick === null ? '' : nick);
-    for (;;)
-    {
-        const k = keys.find (p => s.startsWith (p));
-        if (!k) break;
-        s = s.slice (k.length);
-    }
+    if (!tag) return s;
+    while (s.startsWith (tag)) s = s.slice (tag.length);
     return s;
 }
 // v2.254: пустой ник Discord показывает как логин. Если после снятия ключа на экране то же самое
@@ -10914,10 +10910,13 @@ async function runSelfTest ()
                     nickWithoutTag (SRV, TAG_DEFAULT + TAG_DEFAULT + 'Вася') === 'Вася' &&
                     nickShown ({user: {username: TAG_DEFAULT}}, nickWithoutTag (SRV, TAG_DEFAULT)) === TAG_DEFAULT);
                 setSrv ({ tag_add: true, tag: '★' });
-                selfCheck ('ключ: свой символ и 🔑 снимаются вместе, сколько бы ни было',
-                    nickWithoutTag (SRV, '★🔑★★🔑Вася') === 'Вася' &&
-                    nickWithoutTag (SRV, '🔑🔑') === '' &&
-                    nickWithoutTag (SRV, '★') === '');
+                selfCheck ('ключ: свой символ снимается весь, а 🔑 не трогается',
+                    nickWithoutTag (SRV, '★★★★Вася') === 'Вася' &&
+                    nickWithoutTag (SRV, '★') === '' &&
+                    nickWithoutTag (SRV, '🔑🔑Вася') === '🔑🔑Вася');
+                setSrv ({ tag_add: true, tag: '' });
+                selfCheck ('ключ: пустой tag -- ничего не снимается',
+                    nickWithoutTag (SRV, '🔑Вася') === '🔑Вася');
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
             finally
