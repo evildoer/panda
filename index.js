@@ -4754,19 +4754,13 @@ function nickWithTag (server, nick)
 }
 function nickWithoutTag (server, nick)
 {
-    // v2.254: снимаю с начала ника ВСЕ копии ключа разом, а не по две за проход
-    // v2.255: ключ один -- свой tag сервера, а если он не задан, то стандартный 🔑 (пустой tag -- не снимаю ничего)
+    // v2.254: снимаю с начала ника все копии ключа разом, а не по две за проход.
+    // Ключ один: свой tag сервера, а если он не задан -- стандартный 🔑 (пустой tag -- не снимаю ничего).
     const tag = tagOf (server);
     let s = String (nick === undefined || nick === null ? '' : nick);
     if (!tag) return s;
     while (s.startsWith (tag)) s = s.slice (tag.length);
     return s;
-}
-// v2.254: пустой ник Discord показывает как логин. Если после снятия ключа на экране то же самое
-// (логин сам из одного ключика), менять ник незачем -- Discord не дёргаем.
-function nickShown (member, nickNew)
-{
-    return nickNew || member.user.username;
 }
 const $nickSet = {};
 function nickSetMark (server, uid, hasTag)
@@ -4797,7 +4791,7 @@ async function modNick (server, member)
             if (isStaff (server, member))
             {
                 const nickNew = nickWithoutTag (server, nick);
-                if (nickNew !== nick && nickShown (member, nickNew) !== nick)
+                if (nickNew !== nick)
                 {
                     console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (staff) ' + uuu (member));
                     await setNickLogged (member, nickNew, server)
@@ -4822,7 +4816,7 @@ async function modNick (server, member)
             else
             {
                 const nickNew = nickWithoutTag (server, nick);
-                if (nickNew !== nick && nickShown (member, nickNew) !== nick)
+                if (nickNew !== nick)
                 {
                     console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + uuu (member));
                     await setNickLogged (member, nickNew, server)
@@ -7199,7 +7193,7 @@ async function sweepNicks (server)
             else
             {
                 const nickNew = nickWithoutTag (server, nick);
-                if (nickShown (member, nickNew) === nick)
+                if (nickNew === nick)
                 {
                     nickSetMark (server, vs.id, false);
                     continue;
@@ -7347,7 +7341,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     {
         let nick = member.nickname || member.user.username;
         const roomNickNew = nickWithTag (server, nickWithoutTag (server, nick));
-        if (!nickHasTag (server, nick) && roomNickNew !== nick)
+        if (roomNickNew !== nick)
             await setNickLogged (member, roomNickNew, server)
                 .then (() => console.log ('[' + (d()) + '] [nick] выдал ключ ' + roomTag + ' (комната) ' + uuu (member)))
                 .catch (e => console.error ('[room] ошибка смены ника: ' + e.message));
@@ -10905,10 +10899,9 @@ async function runSelfTest ()
                     nickWithTag (SRV, nickWithoutTag (SRV, '★★Вася')) === '★Вася' &&
                     nickWithoutTag (SRV, nickWithTag (SRV, 'Вася')) === 'Вася');
                 setSrv ({ tag_add: true });
-                selfCheck ('ключ: все ключики снимаются сразу, даже если логин из ключика',
+                selfCheck ('ключ: все копии снимаются сразу',
                     nickWithoutTag (SRV, TAG_DEFAULT + TAG_DEFAULT + TAG_DEFAULT) === '' &&
-                    nickWithoutTag (SRV, TAG_DEFAULT + TAG_DEFAULT + 'Вася') === 'Вася' &&
-                    nickShown ({user: {username: TAG_DEFAULT}}, nickWithoutTag (SRV, TAG_DEFAULT)) === TAG_DEFAULT);
+                    nickWithoutTag (SRV, TAG_DEFAULT + TAG_DEFAULT + 'Вася') === 'Вася');
                 setSrv ({ tag_add: true, tag: '★' });
                 selfCheck ('ключ: свой символ снимается весь, а 🔑 не трогается',
                     nickWithoutTag (SRV, '★★★★Вася') === 'Вася' &&
