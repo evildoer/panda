@@ -7178,18 +7178,15 @@ async function sweepNicks (server)
             checked++;
             const wantTag = hasRights && !isStaff (server, base);
             const known = $nickSet[server] ? $nickSet[server].get (vs.id) : undefined;
-            // v2.257: смотрю на ник в кэше, а не только на пометку: ключ, поставленный рукой,
+            // v2.257: смотрю на сам ник в кэше, а не только на пометку: ключ, поставленный рукой,
             // пометка «ключа нет» прятать не должна. Совпало -- Discord зря не дёргаю.
-            const nickSeen = !!(base && !base.partial && base.user);
-            const seenNick = nickSeen ? (base.nickname || base.user.username || '') : '';
-            if (nickSeen ? nickHasTag (server, seenNick) === wantTag : known === wantTag) continue;
-            let member = await guild.members.fetch ({user: vs.id, force: true}).catch (() => null);
-            const fresh = !!member;
-            if (!member) member = base;
-            if (!member || member.user.bot) continue;
-            let nick = member.nickname || member.user.username;
+            const seenNick = base.partial ? '' : (base.nickname || base.user.username);
+            if (base.partial ? known === wantTag : nickHasTag (server, seenNick) === wantTag) continue;
+            const freshMember = await guild.members.fetch ({user: vs.id, force: true}).catch (() => null);
+            const member = freshMember || base;
+            const nick = member.nickname || member.user.username;
             let hasTag = nickHasTag (server, nick);
-            if (!fresh && !nickSeen && known !== undefined) hasTag = known;
+            if (!freshMember && base.partial && known !== undefined) hasTag = known;
             if (hasTag === wantTag) { nickSetMark (server, vs.id, hasTag); continue; }
             const who = uuu (member);
             if (wantTag)
@@ -7213,8 +7210,7 @@ async function sweepNicks (server)
         // голосового (вышел, пока бота не было, или канал пропал), ключ не положен -- снимаю.
         for (const member of guild.members.cache.values ())
         {
-            if (!member || member.partial || !member.user || member.user.bot) continue;
-            if (inVoice.has (member.id)) continue;
+            if (member.partial || member.user.bot || inVoice.has (member.id)) continue;
             const nick = member.nickname || member.user.username;
             const nickNew = nickWithoutTag (server, nick);
             if (nickNew === nick) continue;
@@ -10969,7 +10965,7 @@ async function runSelfTest ()
                         mSteam.nickname === 'Мод' && mSteam.calls.length === 0, mSteam.nickname);
                 }
                 {
-                    // v2.257: уборка снимает ключ у того, кто вне голосового канала, и не трогает
+                    // v2.257: уборка снимает ключ у того, кто вне голоса, и не трогает
                     // того, кто сидит в своём канале.
                     setSrv ({ tag_add: true });
                     const ownCh = { id: 'roomA', name: 'Своя', permissionOverwrites: { cache: new Map ([
