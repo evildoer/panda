@@ -10765,7 +10765,9 @@ async function netBookTrim ()
         }
     if (ipsGone) dnsChanged ();
     if (linksGone) ipNamesChanged ();
-    if (ipsGone || linksGone)
+    // v2.266: строка только в живом логе бота: консольные команды (node . nickcheck, node . config и др.)
+    // свой экран держат чисто, а эта сводка приходит уже после их старта.
+    if ((ipsGone || linksGone) && BOT_RUN)
         console.log ('[' + (d()) + '] [net] книга сокращена: у имён убрано ' + ipsGone + ' лишних адресов, ' +
             'в обратной таблице -- ' + linksGone + ' записей (до ' + NET_IPS_USED + ' адресов у нужного имени, ' +
             'до ' + NET_IPS_CACHE + ' у неспрошенного, до ' + IP_NAMES_PER_IP + ' имён на адрес)');
@@ -17098,6 +17100,9 @@ if (/^voice$/i.test (String (process.argv[2] || '')))
 // включённый сервер и печатает, кому ключ снял бы и кому поставил бы; ники и права НЕ меняет.
 if (/^nickcheck$/i.test (String (process.argv[2] || '')))
 {
+    // v2.266: на экран -- только строки [nickcheck]; служебный шум запуска (база, музыка, сеть)
+    // копится до конца команды и выбрасывается, как у `node . config`.
+    $cliOwnScreen ();
     const _fin = (_code, _msg) =>
     {
         if (_msg) console.log ('[nickcheck] ' + _msg);
