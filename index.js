@@ -1019,7 +1019,7 @@ const DB_ENC_PREFIX = 'enc1:';
 const DB_ENC_SALT = 'pandamia-db-v1';
 const DB_ENC_HEX = /^[0-9a-fA-F]{64}$/;
 
-const CONSOLE_CMDS = ['help', 'config', 'keygen', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'unkey', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'obhod', 'stop', 'start', 'restart'];
+const CONSOLE_CMDS = ['help', 'config', 'keygen', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'unkey', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'nickcheck', 'obhod', 'stop', 'start', 'restart'];
 const CONSOLE_HELP =
 [
     ['node .',                    'запустить бота и смотреть живой лог (Ctrl+C -- выйти); бот уже играет -- возьму его под присмотр, второго не поднимаю'],
@@ -1045,6 +1045,7 @@ const CONSOLE_HELP =
     ['node . compact',            'сжать базу: вернуть файлу свободные страницы (копия и проверка целостности до и после -- обязательны)'],
     ['node . clearstatus <id>',   'разово снять свою строку из статуса голосового канала'],
     ['node . voice [id канала]',  'проверить вход в голосовой канал по-настоящему (музыка играет именно там)'],
+    ['node . nickcheck',          'пробный прогон проверки ключей в никах: показать, кому ключ снял бы и кому поставил бы; ничего не меняет и живого бота не трогает'],
     ['node . obhod',              'обход блокировки: что сейчас, что можно сделать (--engine --pick --start --stop; нужны права -- один запрос)'],
     ['node . fixauthors <id> [имя] [--dry]', 'проставить автора трекам в очереди, где его нет'],
 ];
@@ -1189,7 +1190,7 @@ if (!BOT_RUN)
 // `node . fixauthors selftest` -- это fixauthors, а не самопроверка.
 const CLI_SELFTEST = !BOT_RUN && cliCmdName === 'selftest' && String (process.argv[2] || '').toLowerCase () === 'selftest';
 const CLI_BUDGET_S = { fixauthors: 600, backup: 300, restore: 300, checkpoint: 300, privacy: 300,
-    cache: 300, ytdlp: 300, cookies: 120, voice: 120, stop: 60, obhod: 3600 };
+    cache: 300, ytdlp: 300, cookies: 120, voice: 120, nickcheck: 120, stop: 60, obhod: 3600 };
 const CLI_BUDGET_DEFAULT_S = 120;
 function $cliDone (_code)
 {
@@ -7801,120 +7802,236 @@ function configDriftIssues ()
     return out;
 }
 
-// v2.264: подсказки (_comment) в рабочем config.json -- по эталону config.example.json при каждом запуске бота.
-// Правятся ТОЛЬКО подсказки: значения, порядок ключей и формат файла остаются как были. Если подсказки
-// к ключу нет, а в примере она есть, -- добавляется перед ключом. Если после правки значения разошлись
-// с исходными, файл не трогается.
-function configCommentsApply (raw, ex)
+// v2.265: рабочий config.json при каждом запуске бота приводится к виду эталона config.example.json.
+// Как в примере: порядок ключей, пустые строки между блоками, вложенность и подсказки (_comment).
+// Значения -- из config.json, они не меняются. Ключей, которых в config.json нет, не добавляю:
+// для них бот и так берёт значение по умолчанию. Лишние ключи (которых нет в примере) не пропадают:
+// остаются в конце своего блока, и [config] по-прежнему скажет о них. Если после правки значения
+// разошлись с исходными, файл не трогается.
+function configLayoutTemplate (exRaw)
 {
-    const eol = raw.includes ('\r\n') ? '\r\n' : '\n';
-    const lines = raw.split (/\r?\n/);
-    const stack = [];
-    const out = [];
-    const res = { raw: raw, changed: false, fixed: 0, added: 0, list: [] };
-    const exObjFor = st =>
-    {
-        if (!st.length) return ex;
-        if (st.length === 1 && st[0] === 'MUSIC') return ex.MUSIC || null;
-        if (st.length === 1 && st[0] === 'SERVERS') return ex.SERVERS || null;
-        if (st.length === 2 && st[0] === 'SERVERS') return (ex.SERVERS || {})['ID_СЕРВЕРА'] || null;
-        let o = ex;
-        for (const k of st) { if (!o || typeof o !== 'object') return null; o = o[k]; }
-        return (o && typeof o === 'object') ? o : null;
-    };
+    const lines = exRaw.split (/\r?\n/);
+    const root = { entries: [] };
+    const stack = [root];
     const keyRe = /^(\s*)"((?:[^"\\]|\\.)*)"\s*:\s*(.*)$/;
     for (const line of lines)
     {
-        const trimmed = line.trim ();
-        if (/^\}/.test (trimmed))
-        {
-            stack.pop ();
-            out.push (line);
-            continue;
-        }
+        const t = line.trim ();
+        if (!t) continue;
+        if (/^\}/.test (t)) { if (stack.length > 1) stack.pop (); continue; }
         const m = line.match (keyRe);
-        if (!m)
-        {
-            out.push (line);
-            continue;
-        }
-        const indent = m[1];
+        if (!m) continue;
         let key = null;
-        try { key = JSON.parse ('"' + m[2] + '"'); } catch (e) { key = null; }
-        if (key === null) { out.push (line); continue; }
-        const rest = m[3];
-        const comma = trimmed.endsWith (',') ? ',' : '';
-        const obj = exObjFor (stack);
-        const where = (stack.join ('.') ? stack.join ('.') + '.' : '');
-        const srvLayer = stack.length === 1 && stack[0] === 'SERVERS';
-        if (/_comment$/.test (key))
-        {
-            if (!srvLayer && obj && typeof obj[key] === 'string')
-            {
-                const want = indent + JSON.stringify (key) + ': ' + JSON.stringify (obj[key]) + comma;
-                if (want !== line)
-                {
-                    res.fixed++; res.changed = true; res.list.push (where + key);
-                    out.push (want);
-                }
-                else out.push (line);
-            }
-            else out.push (line);
-            continue;
-        }
-        if (!/^_/.test (key) && obj)
-        {
-            const ckey = key + '_comment';
-            if (typeof obj[ckey] === 'string')
-            {
-                let pi = out.length - 1;
-                while (pi >= 0 && out[pi].trim () === '') pi--;
-                let prevKey = null;
-                const pm = pi >= 0 ? out[pi].match (keyRe) : null;
-                if (pm) { try { prevKey = JSON.parse ('"' + pm[2] + '"'); } catch (e2) { } }
-                if (prevKey !== ckey)
-                {
-                    res.added++; res.changed = true; res.list.push (where + ckey);
-                    out.push (indent + JSON.stringify (ckey) + ': ' + JSON.stringify (obj[ckey]) + ',');
-                }
-            }
-        }
-        out.push (line);
-        if (/^\s*\{/.test (rest)) stack.push (key);
+        try { key = JSON.parse ('"' + m[2] + '"'); } catch (e) { continue; }
+        const rest = m[3].trim ();
+        const ent = { key: key, indent: m[1], kind: /^\{\s*,?$/.test (rest) ? 'object' : 'value', children: null };
+        stack[stack.length - 1].entries.push (ent);
+        if (ent.kind === 'object') { ent.children = { entries: [] }; stack.push (ent.children); }
     }
-    if (!res.changed) return res;
-    res.raw = out.join (eol);
-    // Проверка: всё, кроме подсказок, должно остаться прежним.
-    const before = JSON.parse (raw), after = JSON.parse (res.raw);
+    return { root: root };
+}
+
+function configCommentsApply (raw, exRaw)
+{
+    const res = { raw: raw, changed: false, fixed: 0, added: 0, order: false, list: [], error: '' };
+    let ex = null, tpl = null, cfg = null;
+    try { ex = JSON.parse (exRaw); tpl = configLayoutTemplate (exRaw); cfg = JSON.parse (raw); }
+    catch (e) { return res; }
+    const eol = raw.includes ('\r\n') ? '\r\n' : '\n';
+    function groupOf (level, key)
+    {
+        const groups = CONFIG_ORDER[level] || [];
+        for (let gi = 0; gi < groups.length; gi++) if (groups[gi].includes (key)) return gi;
+        return -1;
+    }
+    function renderObj (blocks, closeIndent)
+    {
+        const lines = [];
+        blocks.forEach ((b, i) =>
+        {
+            if (b.blank) lines.push ('');
+            const comma = i < blocks.length - 1 ? ',' : '';
+            b.lines.forEach ((l, j) => lines.push (l + (j === b.lines.length - 1 ? comma : '')));
+        });
+        if (closeIndent !== null && closeIndent !== undefined) lines.push (closeIndent + '}');
+        return lines;
+    }
+    function objBlocks (tplEntries, exObj, cfgObj, level, indent, path)
+    {
+        const blocks = [];
+        const used = new Set ();
+        let any = false, curGroup = null;
+        const add = (lines, key) =>
+        {
+            const g = groupOf (level, key);
+            let blank = false;
+            if (any && g >= 0 && g !== curGroup) blank = true;
+            if (g >= 0) curGroup = g;
+            blocks.push ({ blank: blank, lines: lines });
+            any = true;
+        };
+        for (const ent of tplEntries)
+        {
+            const key = ent.key;
+            const isComment = /_comment$/.test (key);
+            const isMeta = !isComment && /^_/.test (key);
+            if (isMeta)
+            {
+                used.add (key);
+                add ([indent + JSON.stringify (key) + ': ' + JSON.stringify (ex[key] === undefined ? '' : ex[key])], key);
+                continue;
+            }
+            if (isComment)
+            {
+                const owner = key.slice (0, -8);
+                if (!cfgObj || !(owner in cfgObj)) continue;
+                if (!exObj || typeof exObj[key] !== 'string') continue;
+                used.add (key);
+                const want = exObj[key];
+                if (!(key in cfgObj)) { res.added++; res.list.push (path + key); }
+                else if (String (cfgObj[key]) !== want) { res.fixed++; res.list.push (path + key); }
+                add ([indent + JSON.stringify (key) + ': ' + JSON.stringify (want)], owner);
+                continue;
+            }
+            if (!cfgObj || !(key in cfgObj)) continue;
+            used.add (key);
+            const val = cfgObj[key];
+            if (ent.kind === 'object')
+            {
+                const subTpl = ent.children ? ent.children.entries : [];
+                const subEx = exObj && typeof exObj === 'object' ? exObj[key] : null;
+                if (key === 'SERVERS' && path === '' && val && typeof val === 'object' && !Array.isArray (val))
+                {
+                    const lines = [indent + JSON.stringify (key) + ': {'];
+                    for (const l of renderObj (serversLines (val, indent + '  '), null)) lines.push (l);
+                    lines.push (indent + '}');
+                    add (lines, key);
+                    continue;
+                }
+                if (val && typeof val === 'object' && !Array.isArray (val))
+                {
+                    const childLevel = (path === '' && key === 'MUSIC') ? 'MUSIC' : (level === 'SERVER' ? 'SERVER' : level);
+                    const sub = objBlocks (subTpl, subEx, val, childLevel, indent + '  ', path + key + '.');
+                    const lines = [indent + JSON.stringify (key) + ': {'];
+                    for (const l of renderObj (sub, null)) lines.push (l);
+                    lines.push (indent + '}');
+                    add (lines, key);
+                    continue;
+                }
+                add ([indent + JSON.stringify (key) + ': ' + JSON.stringify (val)], key);
+                continue;
+            }
+            add ([indent + JSON.stringify (key) + ': ' + JSON.stringify (val)], key);
+        }
+        // Лишние ключи (которых нет в эталоне): не теряю, кладу в конец этого же блока.
+        for (const k of Object.keys (cfgObj || {}))
+        {
+            if (used.has (k)) continue;
+            used.add (k);
+            blocks.push ({ blank: false, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (cfgObj[k])] });
+        }
+        return blocks;
+    }
+    function serversLines (cfgServers, indent)
+    {
+        const srvEntry = tpl.root.entries.find (e => e.key === 'SERVERS' && e.kind === 'object');
+        const srvTplAll = srvEntry && srvEntry.children ? srvEntry.children.entries : [];
+        const srvId = srvTplAll.find (e => e.kind === 'object');
+        const srvTpl = srvId && srvId.children ? srvId.children.entries : [];
+        const exSrv = (ex.SERVERS || {})['ID_СЕРВЕРА'] || {};
+        const blocks = [];
+        let any = false, prevCommentFor = '';
+        for (const k of Object.keys (cfgServers || {}))
+        {
+            const v = cfgServers[k];
+            const isC = /_comment$/.test (k);
+            const owner = isC ? k.slice (0, -8) : '';
+            if (isC && cfgServers[owner] && typeof cfgServers[owner] === 'object')
+            {
+                blocks.push ({ blank: any, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (v)] });
+                any = true;
+                prevCommentFor = owner;
+                continue;
+            }
+            if (!isC && v && typeof v === 'object' && !Array.isArray (v))
+            {
+                const sub = objBlocks (srvTpl, exSrv, v, 'SERVER', indent + '  ', 'SERVERS.' + k + '.');
+                const lines = [indent + JSON.stringify (k) + ': {'];
+                for (const l of renderObj (sub, null)) lines.push (l);
+                lines.push (indent + '}');
+                blocks.push ({ blank: any && prevCommentFor !== k, lines: lines });
+                any = true;
+                prevCommentFor = '';
+                continue;
+            }
+            blocks.push ({ blank: any, lines: [indent + JSON.stringify (k) + ': ' + JSON.stringify (v)] });
+            any = true;
+            prevCommentFor = '';
+        }
+        return blocks;
+    }
+    const topBlocks = objBlocks (tpl.root.entries, ex, cfg, 'TOP', '  ', '');
+    const newRaw = ['{', ...renderObj (topBlocks, ''), ''].join (eol);
+    if (newRaw === raw) return res;
+    // Проверка: все значения, кроме подсказок, должны остаться прежними (порядок ключей не важен).
     const strip = o =>
     {
         if (Array.isArray (o)) return o.map (strip);
         if (o && typeof o === 'object')
         {
             const r = {};
-            for (const k of Object.keys (o)) { if (/_comment$/.test (k)) continue; r[k] = strip (o[k]); }
+            for (const k of Object.keys (o).sort ())
+            {
+                if (/_comment$/.test (k) || /^_/.test (k)) continue;
+                r[k] = strip (o[k]);
+            }
             return r;
         }
         return o;
     };
-    if (JSON.stringify (strip (before)) !== JSON.stringify (strip (after)))
-        throw new Error ('после правки подсказок значения разошлись -- файл не тронут');
+    const after = JSON.parse (newRaw);
+    if (JSON.stringify (strip (cfg)) !== JSON.stringify (strip (after)))
+        throw new Error ('после выравнивания config.json значения разошлись -- файл не тронут');
+    const keySeq = o =>
+    {
+        const seq = [];
+        const walk = (v, p) =>
+        {
+            if (Array.isArray (v)) { seq.push (p + '[]'); return; }
+            if (v && typeof v === 'object')
+            {
+                for (const k of Object.keys (v))
+                {
+                    if (/_comment$/.test (k) || /^_/.test (k)) continue;
+                    walk (v[k], p + k + '.');
+                }
+                return;
+            }
+            seq.push (p);
+        };
+        walk (o, '');
+        return seq;
+    };
+    res.changed = true;
+    res.raw = newRaw;
+    res.order = JSON.stringify (keySeq (cfg)) !== JSON.stringify (keySeq (after));
     return res;
 }
 
-// То же для файла: правит рабочий config.json, если подсказки разошлись с эталоном.
+// То же для файла: приводит рабочий config.json к виду эталона (порядок, блоки, подсказки;
+// значения не меняет).
 function configCommentsSync ()
 {
-    const res = { changed: false, fixed: 0, added: 0, list: [], error: '' };
+    const res = { changed: false, fixed: 0, added: 0, order: false, list: [], error: '' };
     try
     {
         const exFile = __dirname + '/config.example.json';
         if (!fsMod.existsSync (exFile) || !fsMod.existsSync (CONFIG_PATH)) return res;
-        let ex = null;
-        try { ex = JSON.parse (fsMod.readFileSync (exFile, 'utf8')); } catch (e) { return res; }
+        const exRaw = fsMod.readFileSync (exFile, 'utf8');
+        try { JSON.parse (exRaw); } catch (e) { return res; }
         const raw = fsMod.readFileSync (CONFIG_PATH, 'utf8');
         try { JSON.parse (raw); } catch (e) { return res; }     // битый config.json чинит не это
-        const done = configCommentsApply (raw, ex);
+        const done = configCommentsApply (raw, exRaw);
         if (!done.changed) return done;
         fsMod.writeFileSync (CONFIG_PATH + '.tmp', done.raw, 'utf8');
         fsMod.renameSync (CONFIG_PATH + '.tmp', CONFIG_PATH);
@@ -7927,7 +8044,6 @@ function configCommentsSync ()
         return res;
     }
 }
-
 const CONFIG_ORDER = {
     TOP: [
         ['_ЧТО ЭТО'], ['_ПРО_КОММЕНТАРИИ'], ['_ПРО_ЭТАЛОН'], ['_ВЕРХНИЙ_УРОВЕНЬ'],
@@ -8441,6 +8557,8 @@ client.on
             // v2.222: после запуска догоняю доп. права владельцев: role_for_manage или
             // role_for_manage_toggle могли поменяться, пока бот был выключен.
             await catchUpOwnerRights (server);
+            // v2.265: ключи в никах проверяю сразу после запуска, не дожидаясь тика 45 с.
+            await sweepNicks (server);
         }
         srvEnter ('');
         setInterval
@@ -11354,17 +11472,23 @@ async function runSelfTest ()
                     }
                 }
                 {
-                    // v2.264: подсказки в config.json при запуске -- по эталону, значения не меняются.
-                    const exTiny = { A_comment: 'эталон A', B_comment: 'эталон B', B: { C_comment: 'подсказка C' } };
-                    const rawTiny = '{\n  "A_comment": "старая",\n  "A": 1,\n\n  "B": {\n    "C": 2\n  }\n}\n';
-                    const doneTiny = configCommentsApply (rawTiny, exTiny);
-                    const objTiny = JSON.parse (doneTiny.raw);
-                    selfCheck ('config: подсказки заменены эталоном и недостающие добавлены, значения целы',
-                        doneTiny.fixed === 1 && doneTiny.added === 2 &&
-                        objTiny.A_comment === 'эталон A' && objTiny.B_comment === 'эталон B' &&
-                        objTiny.B.C_comment === 'подсказка C' && objTiny.A === 1 && objTiny.B.C === 2);
-                    const doneSame = configCommentsApply (doneTiny.raw, exTiny);
-                    selfCheck ('config: когда подсказки уже по эталону -- файл не трогаем', doneSame.changed === false);
+                    // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
+                    // значения берутся из config.json и не меняются, лишние ключи остаются.
+                    const exTinyRaw = '{\n  "_ЧТО ЭТО": "эталон",\n\n  "ID_comment": "эталон ID",\n  "ID": "1",\n  "TOKEN_comment": "эталон TOKEN",\n  "TOKEN": "2",\n\n  "DEBUG_comment": "эталон DEBUG",\n  "DEBUG": false,\n\n  "MUSIC_comment": "музыка",\n  "MUSIC": {\n    "proxy_comment": "эталон proxy",\n    "proxy": "",\n    "doh_comment": "эталон doh",\n    "doh": true,\n\n    "normalize_comment": "эталон normalize",\n    "normalize": true\n  }\n}\n';
+                    const rawTiny = '{\n  "MUSIC": {\n    "normalize": false,\n    "extra": 7,\n    "proxy_comment": "старая proxy",\n    "proxy": "socks5://x",\n    "doh": false\n  },\n  "ID": "42",\n  "Z": 5,\n  "ID_comment": "старая ID",\n  "TOKEN_comment": "старая TOKEN",\n  "TOKEN": "tok",\n  "DEBUG": true\n}\n';
+                    const wantTiny = '{\n  "_ЧТО ЭТО": "эталон",\n\n  "ID_comment": "эталон ID",\n  "ID": "42",\n  "TOKEN_comment": "эталон TOKEN",\n  "TOKEN": "tok",\n\n  "DEBUG_comment": "эталон DEBUG",\n  "DEBUG": true,\n\n  "MUSIC_comment": "музыка",\n  "MUSIC": {\n    "proxy_comment": "эталон proxy",\n    "proxy": "socks5://x",\n    "doh_comment": "эталон doh",\n    "doh": false,\n\n    "normalize_comment": "эталон normalize",\n    "normalize": false,\n    "extra": 7\n  },\n  "Z": 5\n}\n';
+                    const doneTiny = configCommentsApply (rawTiny, exTinyRaw);
+                    selfCheck ('config: порядок, блоки и подсказки -- как в эталоне, значения свои, лишние ключи на месте',
+                        doneTiny.changed === true && doneTiny.order === true && doneTiny.fixed === 3 && doneTiny.added === 4 &&
+                        doneTiny.raw === wantTiny, doneTiny.raw.split ('\n').slice (0, 6).join (' | '));
+                    selfCheck ('config: значения после выравнивания те же',
+                        JSON.parse (doneTiny.raw).MUSIC.proxy === 'socks5://x' &&
+                        JSON.parse (doneTiny.raw).MUSIC.normalize === false &&
+                        JSON.parse (doneTiny.raw).MUSIC.doh === false &&
+                        JSON.parse (doneTiny.raw).MUSIC.extra === 7 &&
+                        JSON.parse (doneTiny.raw).ID === '42' && JSON.parse (doneTiny.raw).Z === 5);
+                    const doneSame = configCommentsApply (doneTiny.raw, exTinyRaw);
+                    selfCheck ('config: когда файл уже как эталон -- не трогаем', doneSame.changed === false);
                 }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
@@ -15743,7 +15867,7 @@ function configCli ()
             ': эталон -- config.example.json, config.minimal.json -- чтобы запуститься, config.json -- только не по умолчанию:');
         for (const i of tmpl.hard) console.log ('[config]   ' + i);
         for (const i of tmpl.soft) console.log ('[config]   ' + i);
-        console.log ('[config]   правка: порядок, блоки и подсказки -- в config.example.json, потом то же в остальных (config.json правит человек: бот его не переписывает)');
+        console.log ('[config]   правка: порядок, блоки и подсказки -- в config.example.json, потом то же в остальных (config.json бот при запуске приводит к виду эталона: порядок, блоки и подсказки; значения не трогает)');
     }
     console.log ('[config] все ключи и пояснения к ним -- config.example.json; здесь только то, что бот взял сейчас');
     return tmpl.hard.length ? 1 : 0;
@@ -16966,6 +17090,137 @@ if (/^voice$/i.test (String (process.argv[2] || '')))
         return _fin (1, 'голос НЕ работает: канал «' + _ch.name + '» не поднялся за ' + (VOICE_CHECK_MS / 1000) +
             ' с' + (_stuck ? ': ' + _stuck : '') + (_why ? ' (' + _why + ')' : '') +
             ' -- пока это не наладится, музыка играть не сможет');
+    }) ();
+}
+
+// v2.265 -- `node . nickcheck`: пробный прогон проверки ключей в никах.
+// Подключается к Discord своим отдельным клиентом (живого бота не трогает), смотрит каждый
+// включённый сервер и печатает, кому ключ снял бы и кому поставил бы; ники и права НЕ меняет.
+if (/^nickcheck$/i.test (String (process.argv[2] || '')))
+{
+    const _fin = (_code, _msg) =>
+    {
+        if (_msg) console.log ('[nickcheck] ' + _msg);
+        $cliDone (_code);
+    };
+    (async () =>
+    {
+        const _srvList = Object.keys (SERVERS).filter (id => SERVERS[id] && SERVERS[id].allow && /^\d{17,20}$/.test (id));
+        if (!_srvList.length)
+            return _fin (1, 'нет включённых серверов (allow: true) -- проверять нечего');
+        const _cli = new Client ({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+        const _ready = new Promise (res =>
+        {
+            const _tm = setTimeout (() => res ('не дождался входа в Discord за ' + VOICE_CHECK_LOGIN_S + ' с'), VOICE_CHECK_LOGIN_S * 1000);
+            if (_tm.unref) _tm.unref ();
+            _cli.once ('clientReady', () => { clearTimeout (_tm); res (''); });
+        });
+        let _err = '';
+        try { await _cli.login (TOKEN); }
+        catch (e) { _err = oneLine ((e && e.message) || e); }
+        if (!_err) _err = await _ready;
+        if (_err)
+        {
+            try { _cli.destroy (); } catch (e) { }
+            return _fin (1, 'не смог войти в Discord: ' + _err);
+        }
+        console.log ('[nickcheck] вошёл как ' + ((_cli.user && _cli.user.tag) ? _cli.user.tag : 'бот') +
+            ' -- только смотрю, ничего не меняю');
+        let _servers = 0, _changedAll = 0;
+        for (const _srv of _srvList)
+        {
+            const _name = SERVERS[_srv].name || _srv;
+            const _tag = tagOf (_srv);
+            if (!_tag)
+            {
+                console.log ('[nickcheck] сервер «' + _name + '»: символ ключа tag пуст -- ники не трогаю');
+                continue;
+            }
+            const _guild = _cli.guilds.cache.get (_srv);
+            if (!_guild)
+            {
+                console.log ('[nickcheck] сервер «' + _name + '» (' + _srv + '): бота нет на сервере -- пропускаю');
+                continue;
+            }
+            _servers++;
+            const _lines = [];
+            const _inVoice = new Set ();
+            let _checked = 0, _add = 0, _fix = 0, _rem = 0, _out = 0, _outKnown = false, _all = null;
+            for (const _vs of _guild.voiceStates.cache.values ())
+            {
+                if (_cli.user && _vs.id === _cli.user.id) continue;
+                const _ch = _vs.channel || _cli.channels.cache.get (_vs.channelId);
+                if (!_ch) continue;
+                _inVoice.add (_vs.id);
+                let _m = _vs.member || _guild.members.cache.get (_vs.id) || null;
+                if (_m && (_m.partial || !_m.roles || !_m.roles.cache || _m.roles.cache.size === 0)) _m = null;
+                if (!_m) _m = await _guild.members.fetch (_vs.id).catch (() => null);
+                if (!_m || (_m.user && _m.user.bot)) continue;
+                _m = await memberWithRoles (_srv, _guild, _m);
+                if (!_m || _m.partial) continue;
+                const _ow = _ch.permissionOverwrites && _ch.permissionOverwrites.cache
+                    ? _ch.permissionOverwrites.cache.get (_vs.id) : null;
+                const _want = tagEnabled (_srv) && hasOwnerRights (_ow && _ow.allow) && !isStaff (_srv, _m);
+                const _nick = _m.nickname || _m.user.username;
+                const _new = nickDesired (_srv, _nick, _want);
+                _checked++;
+                if (_new === _nick) continue;
+                if (_want)
+                {
+                    const _had = nickHasTag (_srv, _nick);
+                    if (_had) _fix++; else _add++;
+                    _lines.push ((_had ? 'поправил бы' : 'выдал бы') + ' ключ ' + _tag + ' ' + uuu (_m) +
+                        ' в канале «' + _ch.name + '»: было "' + _nick + '", стало "' + _new + '"');
+                }
+                else
+                {
+                    _rem++;
+                    _lines.push ('снял бы ключ ' + _tag + (isStaff (_srv, _m) ? ' (staff) ' : ' (нет прав владельца в канале) ') +
+                        uuu (_m) + ': было "' + _nick + '", стало "' + _new + '"');
+                }
+            }
+            // кто вне голоса, но с ключом: список участников беру через REST (как снимок бота)
+            try
+            {
+                _all = new Map ();
+                let _after = '0';
+                for (;;)
+                {
+                    const _data = await _cli.rest.get ('/guilds/' + _srv + '/members?limit=1000&after=' + _after);
+                    if (!Array.isArray (_data) || !_data.length) break;
+                    for (const _raw of _data) _all.set (_raw.user.id, _raw);
+                    _after = _data[_data.length - 1].user.id;
+                    if (_data.length < 1000) break;
+                }
+                _outKnown = true;
+            }
+            catch (e) { _all = null; }
+            if (!_all)
+                console.log ('[nickcheck] сервер «' + _name + '»: список участников не получен -- вне голоса не проверил');
+            else
+                for (const _raw of _all.values ())
+                {
+                    const _id = _raw.user && _raw.user.id;
+                    if (!_id || _inVoice.has (_id) || _raw.user.bot) continue;
+                    const _nick = _raw.nick || _raw.user.username || '';
+                    const _new = nickWithoutTag (_srv, _nick);
+                    if (_new === _nick) continue;
+                    _out++;
+                    _lines.push ('снял бы ключ ' + _tag + ' (вне голоса) ' + uname (_raw.user, _raw.nick) +
+                        ': было "' + _nick + '", стало "' + _new + '"');
+                }
+            console.log ('[nickcheck] сервер «' + _name + '»: tag_add ' + (tagEnabled (_srv) ? 'включён' : 'выключен') +
+                ', ключ «' + _tag + '», в голосе ' + _checked +
+                (_outKnown ? ', всего участников ' + _all.size : ''));
+            for (const _l of _lines) console.log ('[nickcheck]   ' + _l);
+            console.log ('[nickcheck]   итог: ' + (_lines.length
+                ? 'выдал бы ' + _add + ', поправил бы ' + _fix + ', снял бы ' + (_rem + _out) + ' (из них вне голоса ' + _out + ')'
+                : 'всё как надо -- ни у кого ник не изменился бы'));
+            _changedAll += _lines.length;
+        }
+        try { _cli.destroy (); } catch (e) { }
+        return _fin (0, 'проверено серверов: ' + _servers + '; ников, которые бот изменил бы: ' + _changedAll +
+            ' -- это пробный прогон: ники и права не менялись, живой бот не тронут');
     }) ();
 }
 
@@ -25007,11 +25262,13 @@ if (BOT_RUN)
 {
     const _cfgSync = configCommentsSync ();
     if (_cfgSync.error)
-        console.log ('[' + (d()) + '] [config] подсказки в config.json не поправил: ' + _cfgSync.error);
+        console.log ('[' + (d()) + '] [config] config.json к виду эталона не привёл: ' + _cfgSync.error);
     else if (_cfgSync.changed)
-        console.log ('[' + (d()) + '] [config] подсказки в config.json приведены к config.example.json: исправлено ' +
-            _cfgSync.fixed + ', добавлено ' + _cfgSync.added + ' -- ' + _cfgSync.list.slice (0, 8).join (', ') +
-            (_cfgSync.list.length > 8 ? ', ...и ещё ' + (_cfgSync.list.length - 8) : ''));
+        console.log ('[' + (d()) + '] [config] config.json приведён к виду config.example.json (значения не менялись): ' +
+            'подсказок исправлено ' + _cfgSync.fixed + ', добавлено ' + _cfgSync.added +
+            (_cfgSync.order ? ', порядок ключей и блоки -- как в эталоне' : '') +
+            (_cfgSync.list.length ? ' -- ' + _cfgSync.list.slice (0, 8).join (', ') +
+                (_cfgSync.list.length > 8 ? ', ...и ещё ' + (_cfgSync.list.length - 8) : '') : ''));
 }
 
 for (const _cfgDrift of (BOT_RUN ? configDriftIssues () : []))
