@@ -4782,7 +4782,7 @@ async function modNick (server, member)
     // когда бот увидит его целиком (вход, голос, команда) и позовёт modNick снова.
     if (!member || member.partial) return;
     const tag = tagOf (server);
-    if (!tag || !tagEnabled (server) || member.user.bot) return;
+    if (!tag || member.user.bot) return;
     const nick = member.nickname || member.user.username;
     if (isStaff (server, member))
     {
@@ -4798,7 +4798,7 @@ async function modNick (server, member)
     const voiceOwner = member.voice.channel
         ? member.voice.channel.permissionOverwrites.cache.get (member.id)
         : null;
-    const owns = !!(voiceOwner && hasOwnerRights (voiceOwner.allow));
+    const owns = tagEnabled (server) && !!(voiceOwner && hasOwnerRights (voiceOwner.allow));
     const nickNew = nickDesired (server, nick, owns);
     if (nickNew === nick) return;
     if (owns)
@@ -7142,7 +7142,7 @@ async function sweepNicks (server)
     try
     {
         const guild = client.guilds.cache.get (server);
-        if (!guild || !tagEnabled (server)) return;
+        if (!guild) return;
         const tag = tagOf (server);
         if (!tag) return;
         let states = guild.voiceStates.cache;
@@ -7160,7 +7160,7 @@ async function sweepNicks (server)
             if (!base || base.user.bot) continue;
             base = await memberWithRoles (server, guild, base);
             checked++;
-            const wantTag = hasRights && !isStaff (server, base);
+            const wantTag = tagEnabled (server) && hasRights && !isStaff (server, base);
             // v2.257: смотрю на сам ник в кэше: ключ, поставленный рукой, тоже поправлю.
             // Совпало -- Discord зря не дёргаю.
             const seenNick = base.partial ? '' : (base.nickname || base.user.username);
@@ -7559,7 +7559,7 @@ function configSanityIssues ()
                 'ключ будет обрезан (в нике Discord всего ' + NICK_MAX + ' символов)');
         if (s.tag_add !== undefined && s.tag_add !== null && typeof s.tag_add !== 'boolean')
             out.push ('сервер ' + nm + ': tag_add = ' + JSON.stringify (s.tag_add) + ': ожидается true или false -- ' +
-                'считаю выключенным (ключ в нике не ставлю; сам символ -- ключ tag)');
+                'считаю выключенным (ключ в нике не ставлю, а символ tag с ников снимаю)');
         if (has (s.queue_page) && Number.isFinite (Number (s.queue_page)) && Number (s.queue_page) > 25)
             out.push ('сервер ' + nm + ': queue_page = ' + s.queue_page + ' -- страница будет 25 ' +
                 '(больше Discord не принимает)');
@@ -10942,6 +10942,25 @@ async function runSelfTest ()
                     await modNick (SRV, mSteam);
                     selfCheck ('ключ: staff в своём канале -- ключа нет',
                         mSteam.nickname === 'Мод' && mSteam.calls.length === 0, mSteam.nickname);
+                    setSrv ({ tag_add: false });
+                    const mNoAdd = mkNickMember ('u1', 'Без ключа', ownCh);
+                    await modNick (SRV, mNoAdd);
+                    selfCheck ('ключ: tag_add выключен -- владельцу в своём канале ключ не ставится',
+                        mNoAdd.nickname === 'Без ключа' && mNoAdd.calls.length === 0, mNoAdd.nickname);
+                    const mOff = mkNickMember ('u5', TAG_DEFAULT + 'Бывший', ownCh);
+                    await modNick (SRV, mOff);
+                    selfCheck ('ключ: tag_add выключен -- стоящий ключ снимается',
+                        mOff.nickname === 'Бывший' && mOff.calls.length === 1, mOff.nickname);
+                    setSrv ({ tag_add: false, tag: '★' });
+                    const mSym = mkNickMember ('u6', '★' + TAG_DEFAULT + 'Чужой', ownCh);
+                    await modNick (SRV, mSym);
+                    selfCheck ('ключ: tag_add выключен -- снимается только указанный символ tag',
+                        mSym.nickname === TAG_DEFAULT + 'Чужой', mSym.nickname);
+                    setSrv ({ tag_add: false, tag: '' });
+                    const mBlank = mkNickMember ('u7', TAG_DEFAULT + 'Целый', ownCh);
+                    await modNick (SRV, mBlank);
+                    selfCheck ('ключ: пустой tag -- бот ник не трогает',
+                        mBlank.nickname === TAG_DEFAULT + 'Целый' && mBlank.calls.length === 0, mBlank.nickname);
                 }
                 {
                     // v2.257: уборка снимает ключ у того, кто вне голоса, и не трогает
@@ -10980,6 +10999,10 @@ async function runSelfTest ()
                             mDup.nickname === TAG_DEFAULT + 'Дубль', mDup.nickname);
                         selfCheck ('уборка ключа: без ключа ник не трогаем',
                             mClean.calls.length === 0 && mClean.nickname === 'Без ключа');
+                        setSrv ({ tag_add: false });
+                        await sweepNicks (SRV);
+                        selfCheck ('уборка ключа: tag_add выключен -- ключ снимается и у владельца в своём канале',
+                            mIn.nickname === 'В голосе' && mDup.nickname === 'Дубль', mIn.nickname + ' / ' + mDup.nickname);
                     }
                     finally
                     {
@@ -15316,10 +15339,10 @@ function configCli ()
         row ('channel_rights_dm_toggle', channelRightsDmOn (id) ? 'да -- ЛС при ручной правке прав канала' : 'нет -- без ЛС (журнал остаётся)',
             has ('channel_rights_dm_toggle') ? 'config.json' : 'по умолчанию (да)');
         row ('tag_add (ключ в нике)', YN (tagEnabled (id)),
-            s.tag_add === undefined || s.tag_add === null ? 'по умолчанию (не ставится)'
+            s.tag_add === undefined || s.tag_add === null ? 'по умолчанию (не ставится, снимается)'
                 : (typeof s.tag_add === 'boolean' ? 'config.json' : 'config.json (мусор -- выкл, см. замечания)'));
         row ('tag (ключ в нике)', typeof s.tag === 'string'
-                ? (s.tag ? s.tag : 'пусто -- ключ не ставится')
+                ? (s.tag ? s.tag : 'пусто -- ключ не ставится и не снимается')
                 : TAG_DEFAULT + ' (по умолчанию)',
             has ('tag') ? 'config.json' : 'по умолчанию (' + TAG_DEFAULT + ')');
         row ('welcome_prefix', s.welcome_prefix === false ? 'нет (без описания бота)' : 'да', has ('welcome_prefix') ? 'config.json' : 'по умолчанию (да)');
