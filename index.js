@@ -5271,7 +5271,7 @@ function logTo (channelId)
     return {
         send: async (payload) =>
         {
-            if (!channelId) return;
+            if (!channelId) return false;
             try
             {
                 let ch = client.channels.cache.get (channelId);
@@ -5279,13 +5279,15 @@ function logTo (channelId)
                 if (!ch || typeof ch.send !== 'function')
                 {
                     console.error ('[log] канал журнала ' + channelId + ' недоступен -- запись пропущена');
-                    return;
+                    return false;
                 }
                 await sendFit (ch, payload);
+                return true;
             }
             catch (e)
             {
                 console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + e.message);
+                return false;
             }
         },
     };
@@ -5492,16 +5494,6 @@ function voiceRoomWords (r, on, room)
         (on ? r.icon : r.iconOff);
 }
 
-// Чем это сделано -- для строки в живом логе (одно место на все источники).
-function voiceRoomWhy (source, r, on)
-{
-    if (source === 'кнопка')         return (on ? 'выдано' : 'снято') + ' кнопкой в списке участников';
-    if (source === 'права канала' || source === 'права канала (вне комнаты)')
-        return (on ? 'выдано' : 'снято') + ' правкой прав канала';
-    if (source === 'вне голосового') return 'снято -- ' + r.kind + ' сняли, пока человека не было в голосовом';
-    return '';
-}
-
 // v2.213: бот сам меняет права комнаты кнопкой мут/глухота, и Discord присылает channelUpdate на эту
 // правку. Раньше обработчик ручной правки принимал её за чужую и снимал только что поставленный
 // серверный мут (в живом логе: «выдано кнопкой» -> через 1-2 с «мут снят -- ограничения по комнатам у
@@ -5553,8 +5545,10 @@ async function voiceRoomDeny (room, uid, r, on)
     }
 }
 
-// Единственное место, где о муте/дефе узнают человек и staff: письмо в личку, запись в журнал сервера,
-// строка в живом логе и (где положено) запись в журнал аудита Discord.
+// Единственное место, где о муте/дефе узнают человек и staff: письмо в личку, запись в журнал сервера
+// и ОДНА строка-итог в живом логе (v2.263): сначала что сделано, потом что получилось с правами
+// комнаты, журналом сервера и письмом. Раньше это были три строки вразнобой, а строка с автором
+// приходила последней, через журнал аудита.
 async function voiceRoomTell (source, state, r, on, room, o)
 {
     const opt = o || {};
@@ -5575,39 +5569,25 @@ async function voiceRoomTell (source, state, r, on, room, o)
         const src = VOICE_ROOM_SOURCES[source] || {};
         const words = voiceRoomWords (r, on, room);
         const dmOff = !!src.dmToggle && !channelRightsDmOn (room.guild.id);
-        if (!member.user.bot)
-        {
-            if (dmOff)
-                console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ЛС ' + uuu (member) +
-                    ' не отправляю -- channel_rights_dm_toggle: false (правка прав канала в «' + code (cc (room)) + '»)');
-            else
-            {
-                try
-                {
-                    await member.send
-                    (
-                        {
-                            embeds:
-                            [{
-                                color: on ? r.colorOn : r.colorOff,
-                                description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners),
-                            }],
-                        });
-                    console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: написал ' + uuu (member) +
-                        ' в личку -- ограничение в «' + code (cc (room)) + '» ' + voiceRoomWhy (source, r, on));
-                }
-                catch (e)
-                {
-                    console.error ('[voice] ' + r.kind + ' по комнате: в личку не написалось (' + oneLine (e && e.message) +
-                        ') -- человек об этом узнает из журнала сервера и журнала аудита');
-                }
-            }
-        }
         const server = room.guild.id;
         const log_channel = SERVERS[server] ? (SERVERS[server].log_channel || '') : '';
+        const roomName = '«' + code (cc (room)) + '»';
+        const results = [];
+        // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ждём его до ~2 с.
+        let actor = null;
+        if (src.audit && typeof room.guild.fetchAuditLogs === 'function')
+        {
+            for (let i = 0; i < 3 && !actor; i++)
+            {
+                if (i) await new Promise (res => setTimeout (res, 800));
+                actor = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
+            }
+        }
+        if (source === 'кнопка')
+            results.push ('права комнаты: ок');
         if (log_channel)
         {
-            await logTo (log_channel).send
+            const sent = await logTo (log_channel).send
             ({
                 embeds:
                 [{
@@ -5624,13 +5604,40 @@ async function voiceRoomTell (source, state, r, on, room, o)
                     timestamp: dt (),
                 }],
             });
-            console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: запись ушла в журнал сервера «' +
-                code (cc (room)) + '»' + (src.note ? ' ' + src.note : ''));
+            results.push ('журнал сервера: ' + (sent ? 'записал' : 'не вышло'));
         }
-        if (src.audit)
-            logAction (room.guild, AuditLogEvent.MemberUpdate, state.id,
-                (on ? 'поставил ' : 'снял ') + r.kind + (on ? ' ' : ' с ') +
-                uuu (member) + ' в комнате «' + room.name + '»');
+        else results.push ('журнал сервера: не настроен');
+        if (member.user.bot)
+            results.push ('ЛС: не нужно (бот)');
+        else if (dmOff)
+            results.push ('ЛС: не отправлял (channel_rights_dm_toggle: false)');
+        else
+        {
+            try
+            {
+                await member.send
+                (
+                    {
+                        embeds:
+                        [{
+                            color: on ? r.colorOn : r.colorOff,
+                            description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners),
+                        }],
+                    });
+                results.push ('ЛС: отправил');
+            }
+            catch (e)
+            {
+                results.push ('ЛС: не дошло (' + oneLine (e && e.message) + ')');
+            }
+        }
+        let head;
+        if (source === 'кнопка')
+            head = (actor ? whoText (actor) : 'кто-то ') + (on ? 'поставил ' : 'снял ') + r.kind + ' ' +
+                uuu (member) + ' в комнате ' + roomName;
+        else
+            head = r.kind + ' по комнате: ' + uuu (member) + ' в ' + roomName;
+        console.log ('[' + (d()) + '] [voice] ' + head + ' -- ' + results.join (', '));
     }
     catch (e)
     {
