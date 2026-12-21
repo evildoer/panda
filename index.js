@@ -4012,8 +4012,7 @@ client.on
         const _again = $bootOnce;
         console.log
         (
-            '[' + (d()) + '] ' +
-            `Logged in as ${client.user.tag}!` +
+            '[' + (d()) + '] [bot] вошёл в Discord как ' + client.user.tag + '!' +
             (_again ? ' (вход после переподключения -- отчёты и музыка не дублируются)' : '')
         );
         if (_again) { schedulePresence (true); return; }
@@ -4041,8 +4040,8 @@ client.on
             (
                 user => sendHelpDm (user, Object.keys (SERVERS)[0])
             )
-            .then (() => console.log ('[' + (d()) + '] стартовая ЛС отправлена ' + uid))
-            .catch (e => console.error ('[' + (d()) + '] стартовая ЛС не ушла ' + uid + ': ' + e.message));
+            .then (() => console.log ('[' + (d()) + '] [bot] стартовая ЛС отправлена ' + uid))
+            .catch (e => console.error ('[' + (d()) + '] [bot] стартовая ЛС не ушла ' + uid + ': ' + e.message));
         }
     }
 );
@@ -4268,7 +4267,7 @@ client.on ('messageCreate', async message =>
                     console.log
                     (
                         '[' + (d()) + '] [pipe] ' +
-                        'message from bot (by ' + (message.member ? uuu (message.member) : message.author.username) + '): ' + _shown
+                        'сообщение от бота (написал ' + (message.member ? uuu (message.member) : message.author.username) + '): ' + _shown
                     );
                     await message.delete ().catch
                     (
@@ -4279,9 +4278,9 @@ client.on ('messageCreate', async message =>
                 {
                     console.log
                     (
-                        '[' + (d()) + '] ' +
+                        '[' + (d()) + '] [pipe] ' +
                         '[_CHANNEL_NOT_FOUND_] ' +
-                        'message from bot (by ' + (message.member ? uuu (message.member) : message.author.username) + '): ' + _shown
+                        'сообщение от бота (написал ' + (message.member ? uuu (message.member) : message.author.username) + '): ' + _shown
                     );
                 }
                 else
@@ -4769,46 +4768,159 @@ function nickDesired (server, nick, wantTag)
     const base = nickWithoutTag (server, nick);
     return wantTag ? nickWithTag (server, base) : base;
 }
+const NICK_SETTLE_MS = 2500;        // v2.261: ждём 2–3 с: за это время события переезда/дефа улягутся,
+const NICK_RETRY_MIN_MS = 5000;     // и ник меняется один раз, а не «выдал -- снял» в соседних строках.
+const NICK_RETRY_MAX_MS = 120000;
+const $nickJobs = new Map ();       // ключ server:id -> одна отложенная смена ника
+const $nickErrAt = new Map ();      // ключ server:id|текст -> когда уже писали об ошибке (чтобы не спамить)
+
 async function setNickLogged (member, newNick)
 {
     await member.setNickname (newNick);
     member.nickname = newNick;
 }
 
-async function modNick (server, member)
+// v2.261: что нужно сделать с ником прямо сейчас (без записи). null -- не трогаем;
+// kind: 'staff' | 'add' | 'fix' | 'remove'.
+function nickPlan (server, member)
 {
     // v2.168: с частью GuildMember события обновления приходят и о тех, кого бот ещё не видел: у такого
     // участника нет ни ролей, ни голосового состояния -- судить о правах нельзя. Поэтому молча ждём,
     // когда бот увидит его целиком (вход, голос, команда) и позовёт modNick снова.
-    if (!member || member.partial) return;
+    if (!member || member.partial) return null;
     const tag = tagOf (server);
-    if (!tag || member.user.bot) return;
+    if (!tag || !member.user || member.user.bot) return null;
     const nick = member.nickname || member.user.username;
     if (isStaff (server, member))
     {
         const nickNew = nickWithoutTag (server, nick);
-        if (nickNew !== nick)
-        {
-            console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (staff) ' + uuu (member));
-            await setNickLogged (member, nickNew)
-                .catch (e => console.error ('[nick] ошибка смены ника: ' + e.message));
-        }
-        return;
+        return nickNew === nick ? { kind: '' } : { kind: 'staff', tag: tag, nick: nick, nickNew: nickNew };
     }
-    const voiceOwner = member.voice.channel
-        ? member.voice.channel.permissionOverwrites.cache.get (member.id)
-        : null;
+    const voiceCh = member.voice && member.voice.channel ? member.voice.channel : null;
+    const voiceOwner = voiceCh ? voiceCh.permissionOverwrites.cache.get (member.id) : null;
     const owns = tagEnabled (server) && !!(voiceOwner && hasOwnerRights (voiceOwner.allow));
     const nickNew = nickDesired (server, nick, owns);
-    if (nickNew === nick) return;
-    if (owns)
-        console.log ('[' + (d()) + '] [nick] ' + (nickHasTag (server, nick) ? 'поправил' : 'выдал') + ' ключ ' + tag + ' ' + uuu (member) +
-            ' в канале «' + member.voice.channel.name + '»' +
-            (nickNew !== tag + nick ? ' (было "' + nick + '", стало "' + nickNew + '")' : ''));
-    else
-        console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + uuu (member));
-    await setNickLogged (member, nickNew)
-        .catch (e => console.error ('[nick] ошибка смены ника: ' + e.message));
+    if (nickNew === nick) return { kind: '' };
+    return {
+        kind: owns ? (nickHasTag (server, nick) ? 'fix' : 'add') : 'remove',
+        tag: tag, nick: nick, nickNew: nickNew,
+        channelName: voiceCh ? voiceCh.name : '',
+    };
+}
+
+function nickLogDone (member, plan)
+{
+    if (plan.kind === 'staff')
+        console.log ('[' + (d()) + '] [nick] снял ключ ' + plan.tag + ' (staff) ' + uuu (member));
+    else if (plan.kind === 'add' || plan.kind === 'fix')
+        console.log ('[' + (d()) + '] [nick] ' + (plan.kind === 'fix' ? 'поправил' : 'выдал') + ' ключ ' + plan.tag + ' ' + uuu (member) +
+            (plan.channelName ? ' в канале «' + plan.channelName + '»' : '') +
+            (plan.nickNew !== plan.tag + plan.nick ? ' (было "' + plan.nick + '", стало "' + plan.nickNew + '")' : ''));
+    else if (plan.kind === 'remove')
+        console.log ('[' + (d()) + '] [nick] снял ключ ' + plan.tag + ' ' + uuu (member));
+}
+
+function nickErrSay (key, member, msg)
+{
+    const k = key + '|' + msg;
+    const now = Date.now ();
+    if (now - ($nickErrAt.get (k) || 0) < 10 * 60 * 1000) return;
+    $nickErrAt.set (k, now);
+    if ($nickErrAt.size > 500)
+        for (const [kk, at] of $nickErrAt) if (now - at > 10 * 60 * 1000) $nickErrAt.delete (kk);
+    console.error ('[' + (d()) + '] [nick] ошибка смены ника для ' + uuu (member) + ': ' + msg);
+}
+
+function nickCancel (server, id)
+{
+    const key = String (server) + ':' + String (id);
+    const job = $nickJobs.get (key);
+    if (!job) return;
+    clearTimeout (job.timer);
+    $nickJobs.delete (key);
+    job.done ();
+}
+
+async function nickRunJob (job)
+{
+    if ($nickJobs.get (job.key) !== job) return;
+    if (job.notBefore && Date.now () < job.notBefore)
+    {
+        job.timer = setTimeout (() => { void nickRunJob (job); }, job.notBefore - Date.now ());
+        return;
+    }
+    $nickJobs.delete (job.key);
+    job.timer = null;
+    const server = job.server;
+    let member = job.member;
+    try
+    {
+        const guild = client.guilds.cache.get (server);
+        const fresh = guild && guild.members && guild.members.cache ? guild.members.cache.get (member.id) : null;
+        if (fresh) member = fresh;
+    }
+    catch (e) { }
+    // Проверяю всё заново прямо перед сменой: пока ждали, человек мог уйти из канала,
+    // потерять права или получить роль staff -- тогда ник не трогаем.
+    const plan = nickPlan (server, member);
+    if (!plan || !plan.kind) { job.done (); return; }
+    try
+    {
+        await setNickLogged (member, plan.nickNew);
+        nickLogDone (member, plan);
+        job.done ();
+    }
+    catch (e)
+    {
+        const code = (e && e.code) || (e && e.rawError && e.rawError.code);
+        const raSec = Number ((e && e.rawError && e.rawError.retry_after) || (e && e.retryAfter) || 0);
+        if (code === 429 || /rate.?limit/i.test (String ((e && e.message) || '')))
+        {
+            const wait = Math.min (NICK_RETRY_MAX_MS, Math.max (NICK_RETRY_MIN_MS, Math.round (raSec * 1000) || NICK_RETRY_MIN_MS));
+            job.notBefore = Date.now () + wait;
+            const rk = job.key + '|limit';
+            const now = Date.now ();
+            if (now - ($nickErrAt.get (rk) || 0) > 60 * 1000)
+            {
+                $nickErrAt.set (rk, now);
+                console.log ('[' + (d()) + '] [nick] Discord просит подождать (лимит смены ника): ' + uuu (member) +
+                    ' -- повторю через ' + Math.round (wait / 1000) + ' с');
+            }
+            job.timer = setTimeout (() => { void nickRunJob (job); }, wait);
+            $nickJobs.set (job.key, job);
+            return;
+        }
+        if (code !== 10007 && code !== 40032 && code !== 10013)
+            nickErrSay (job.key, member, oneLine ((e && e.message) || e, 150));
+        job.done ();
+    }
+}
+
+function modNick (server, member, waitMs = NICK_SETTLE_MS)
+{
+    if (!member) return Promise.resolve ();
+    const key = String (server) + ':' + String (member.id);
+    const plan = nickPlan (server, member);
+    let job = $nickJobs.get (key);
+    if (!plan || !plan.kind)
+    {
+        // нужного ника уже нет -- отменяю и отложенную смену (иначе она дёрнула бы Discord зря)
+        if (job) { clearTimeout (job.timer); $nickJobs.delete (key); job.done (); }
+        return Promise.resolve ();
+    }
+    if (!job)
+    {
+        let done;
+        const promise = new Promise (r => { done = r; });
+        job = { key: key, server: server, member: member, promise: promise, done: done, timer: null, notBefore: 0 };
+        $nickJobs.set (key, job);
+    }
+    job.member = member;
+    if (job.timer) clearTimeout (job.timer);
+    const wait = Math.max (0, Number (waitMs) || 0);
+    const left = job.notBefore ? Math.max (0, job.notBefore - Date.now ()) : 0;
+    job.timer = setTimeout (() => { void nickRunJob (job); }, Math.max (wait, left));
+    return job.promise;
 }
 
 client.on ('channelCreate', async (newChannel) =>
@@ -4896,13 +5008,13 @@ var bitrate = 64;
                     (
                         async channel =>
                         {
-                            await modNick
+                            modNick
                             (
                                 server, owner
                             )
                             .catch (console.error);
                             logChannelOwnerRights (server, newChannel, owner, false);
-                            console.log ('[' + (d()) + '] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
+                            console.log ('[' + (d()) + '] [владелец] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
                         }
                     )
                     .catch (e => console.error ('[channelUpdate] ошибка прав канала: ' + e.message));
@@ -4923,7 +5035,7 @@ client.on ('channelDelete', async (channel) =>
         for (const owner of owners.values ())
         {
             logChannelOwnerRights (server, channel, owner, true, true);
-            console.log ('[' + (d()) + '] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» (удаление канала)');
+            console.log ('[' + (d()) + '] [владелец] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» (удаление канала)');
         }
     }
 });
@@ -4967,7 +5079,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     )
                     .catch (console.error);
                 }
-                console.log ('[' + (d()) + '] канал ' + oldChannel.name + ' переименован в ' + newChannel.name);
+                console.log ('[' + (d()) + '] [channel] канал ' + oldChannel.name + ' переименован в ' + newChannel.name);
             }
             let all = new Map([...newChannel.members, ...owners, ...oldOwners]);
             for (let [id, member] of all)
@@ -4984,7 +5096,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                         (
                             async channel =>
                             {
-                                await modNick
+                                modNick
                                 (
                                     server, member
                                 )
@@ -4992,7 +5104,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                                 if (freshOwner)
                                 {
                                     logChannelOwnerRights (server, newChannel, member, false);
-                                    console.log ('[' + (d()) + '] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
+                                    console.log ('[' + (d()) + '] [владелец] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
                                 }
                             }
                         )
@@ -5000,13 +5112,13 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     }
                     else if (freshOwner)
                     {
-                        await modNick
+                        modNick
                         (
                             server, member
                         )
                         .catch (console.error);
                         logChannelOwnerRights (server, newChannel, member, false);
-                        console.log ('[' + (d()) + '] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
+                        console.log ('[' + (d()) + '] [владелец] ' + uuu (member) + ' получил права в канале «' + newChannel.name + '»');
                     }
                 }
                 else
@@ -5015,9 +5127,9 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     {
                         const lostOwner = oldOwners.get (id);
                         logChannelOwnerRights (server, newChannel, lostOwner, true);
-                        console.log ('[' + (d()) + '] ' + uuu (lostOwner) + ' лишился прав в канале «' + newChannel.name + '»');
+                        console.log ('[' + (d()) + '] [владелец] ' + uuu (lostOwner) + ' лишился прав в канале «' + newChannel.name + '»');
                     }
-                    await modNick
+                    modNick
                     (
                         server, member
                     )
@@ -5045,7 +5157,7 @@ client.on
         const server = newMember.guild.id;
         if (server in SERVERS && SERVERS[server].allow)
         {
-            await modNick
+            modNick
             (
                 server, newMember
             )
@@ -5145,11 +5257,13 @@ async function auditWho (guild, action, targetId, maxAgeMs = 20000)
     return null;
 }
 
+// v2.261: имя человека пишется прямо перед действием, без скобок «(кто: ...)»:
+// «kensiu выкинул Васю ...» вместо «(кто: kensiu) выкинул Васю ...».
 function whoText (who)
 {
     if (!who) return '';
     const isBot = !!client.user && (who === client.user.username || String (who).startsWith (client.user.username + ' ('));
-    return '(кто: ' + (isBot ? 'бот' : who) + ') ';
+    return (isBot ? 'бот' : who) + ' ';
 }
 
 function logTo (channelId)
@@ -5206,7 +5320,7 @@ function appealLog (server, state)
             }
         );
     }
-    console.log ('[' + (d()) + '] ' + uuu (state.member) + ' подал апелляцию в канале «' + state.channel.name + '»');
+    console.log ('[' + (d()) + '] [voice] ' + uuu (state.member) + ' подал апелляцию в канале «' + state.channel.name + '»');
 }
 
 function logAction (guild, action, targetId, text)
@@ -5214,8 +5328,8 @@ function logAction (guild, action, targetId, text)
     setTimeout (() =>
     {
         auditWho (guild, action, targetId, 20000)
-        .then (who => console.log ('[' + (d()) + '] ' + whoText (who) + text))
-        .catch (() => console.log ('[' + (d()) + '] ' + text));
+        .then (who => console.log ('[' + (d()) + '] [voice] ' + (who ? whoText (who) : 'кто-то ') + text))
+        .catch (() => console.log ('[' + (d()) + '] [voice] кто-то ' + text));
     }, 700);
 }
 
@@ -5224,7 +5338,7 @@ function byWhom (guild, action, text)
     setTimeout (() =>
     {
         auditWho (guild, action, null, 12000)
-        .then (who => { if (who) console.log ('[' + (d()) + '] ' + whoText (who) + text); })
+        .then (who => { if (who) console.log ('[' + (d()) + '] [voice] ' + whoText (who) + text); })
         .catch (() => {});
     }, 1500);
 }
@@ -5515,7 +5629,8 @@ async function voiceRoomTell (source, state, r, on, room, o)
         }
         if (src.audit)
             logAction (room.guild, AuditLogEvent.MemberUpdate, state.id,
-                uuu (member) + ' ' + r.kind + (on ? ' в комнате «' : ' снят в комнате «') + room.name + '»');
+                (on ? 'поставил ' : 'снял ') + r.kind + (on ? ' ' : ' с ') +
+                uuu (member) + ' в комнате «' + room.name + '»');
     }
     catch (e)
     {
@@ -5761,7 +5876,7 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
         scheduleVoiceStatus (server);
         checkListeners (server);
         daveWatchMembers (server, oldState, newState);   // смена состава: жду смену ключей шифрования
-        await modNick
+        modNick
         (
             server, newState.member
         )
@@ -5850,7 +5965,7 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
                             console.log ('[' + (d()) + '] [voice] деф боту ' + uuu (newState.member) + ' в «' +
                                 code (cc (newState.channel)) + '»: запомнил, но запрет Connect ботам не пишу' + ' (в общий канал не переношу)');
                             logAction (newState.guild, AuditLogEvent.MemberUpdate, newState.id,
-                                uuu (newState.member) + ' деф в комнате «' + newState.channel.name + '»');
+                                'поставил деф ' + uuu (newState.member) + ' в комнате «' + newState.channel.name + '»');
                             continue;
                         }
                     }
@@ -5902,10 +6017,15 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
 });
 
 const POLL_PERIOD = 45 * 1000;
+const POLL_RETRY_MS = 8 * 1000;       // v2.261: сеть моргнула -- список участников пробуем ещё раз поскорее,
+const POLL_RETRY_MAX = 3;             // а не ждём целый тик 45 с (и не долбим Discord бесконечно).
 
 var $membersSnapshot = {};
 var $pollWarnAt = {};
 var $membersSnapshotAt = {};
+var $pollBusy = {};
+var $pollRetryCount = {};
+var $pollRetryTimer = {};
 
 async function resolveUser (uid, raw)
 {
@@ -5981,7 +6101,7 @@ async function handleMemberEvent (member, isJoin)
         const raw = snapRaw || rawOfMember (member);
         const who = (member.user && member.user.username) ? member.user : await resolveUser (uid, raw);
         const whoShown = uname (who, raw && raw.nick);
-        console.log ('[' + (d()) + '] участник ' + whoShown + (isJoin ? ' ЗАШЁЛ на ' : ' ВЫШЕЛ с ') +
+        console.log ('[' + (d()) + '] [member] ' + whoShown + (isJoin ? ' вошёл на сервер ' : ' вышел с сервера ') +
             SERVERS[server].name + ' (мгновенно)');
         if (isJoin)
         {
@@ -6445,7 +6565,7 @@ async function sweepExpiredBans (server)
                 const user = await members.unban (id, 'Таймаут истёк (снято при проверке)');
                 await db (server, 'membersBanTimeout', id, null);
                 unbannedAny = true;
-                console.log ('[' + (d()) + '] участник ' + memberNameOf (server, id, user) + ' разбанен (свип по базе)');
+                console.log ('[' + (d()) + '] [ban] участник ' + memberNameOf (server, id, user) + ' разбанен (свип по базе)');
             }
             catch (e)
             {
@@ -6457,7 +6577,7 @@ async function sweepExpiredBans (server)
                 else if (/Missing Permissions|50013|Missing Access|50001/i.test (e.message))
                 {
                     await db (server, 'membersBanTimeout', id, null);
-                    console.error ('[' + (d()) + '] участник ' + memberNameOf (server, id, null) + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
+                    console.error ('[' + (d()) + '] [ban] участник ' + memberNameOf (server, id, null) + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
                         ' -- запись убрал, чтобы не спамить каждый тик; разбань вручную, если бан есть');
                 }
                 else
@@ -6707,7 +6827,7 @@ async function handleMemberJoin (server, uid, raw)
         (
             async () =>
             {
-                console.log ('[' + (d()) + '] участник ' + username + ' забанен до ' + d (until, true) +
+                console.log ('[' + (d()) + '] [ban] участник ' + username + ' забанен до ' + d (until, true) +
                     ' (оставалось ' + dd (until) + ', перезаход во время таймаута)');
                 banHistoryAdd (server, uid, 'ban');
                 banTimerSet (server, uid, left, async () =>
@@ -6717,27 +6837,27 @@ async function handleMemberJoin (server, uid, raw)
                         const u = await guild.members.unban (uid, 'Таймаут истёк');
                         await db (server, 'membersBanTimeout', uid, null);
                         banHistoryAdd (server, uid, 'unban');
-                        console.log ('[' + (d()) + '] участник ' + username + ' разбанен (срок истёк)');
+                        console.log ('[' + (d()) + '] [ban] участник ' + username + ' разбанен (срок истёк)');
                     }
                     catch (e)
                     {
                         if (/Unknown Ban|10026|404/i.test (String (e && e.message)))
                         {
                             await db (server, 'membersBanTimeout', uid, null);
-                            console.log ('[' + (d()) + '] участник ' + username + ' уже не в бане (разбанен вручную или раньше) -- запись убрал');
+                            console.log ('[' + (d()) + '] [ban] участник ' + username + ' уже не в бане (разбанен вручную или раньше) -- запись убрал');
                         }
                         else
-                            console.error ('[' + (d()) + '] участник ' + username + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
+                            console.error ('[' + (d()) + '] [ban] участник ' + username + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
                                 ' -- запись оставил, сниму при следующей проверке/запуске');
                     }
                 });
             }
         )
-        .catch (e => console.error ('[' + (d()) + '] участник ' + username + ' НЕ забанен (перезаход): ' + banWhy (e) +
+        .catch (e => console.error ('[' + (d()) + '] [ban] участник ' + username + ' НЕ забанен (перезаход): ' + banWhy (e) +
             ' -- таймаут в базе остался, значит при следующем входе до конца срока попробую снова (и снова напишу в ЛС)'));
         return;
     }
-    console.log ('[' + (d()) + '] участник ' + username + ' вернулся во время таймаута, но бан не выдан' +
+    console.log ('[' + (d()) + '] [ban] участник ' + username + ' вернулся во время таймаута, но бан не выдан' +
         ' (onEnterBanRealy выключен, оставалось ' + dd (until) + ')');
 }
 
@@ -6773,13 +6893,13 @@ async function handleMemberLeave (server, uid, raw, since = 0)
             );
             banned = true;
             banHistoryAdd (server, uid, 'ban');
-            console.log ('[' + (d()) + '] участник ' + username + ' забанен до ' + d (untilLeave, true) +
+            console.log ('[' + (d()) + '] [ban] участник ' + username + ' забанен до ' + d (untilLeave, true) +
                 ' (' + onLeaveBanTimeout + ' мин., при выходе)');
         }
         catch (e)
         {
             banHistoryAdd (server, uid, 'timeout');
-            console.error ('[' + (d()) + '] участник ' + username + ' НЕ забанен (бан при выходе не выдался): ' + banWhy (e) +
+            console.error ('[' + (d()) + '] [ban] участник ' + username + ' НЕ забанен (бан при выходе не выдался): ' + banWhy (e) +
                 ' -- таймаут ' + onLeaveBanTimeout + ' мин. всё равно записан: вернётся раньше срока -- ' +
                 (onEnterBanRealy
                     ? 'попробую забанить снова (onEnterBanRealy)'
@@ -6790,7 +6910,7 @@ async function handleMemberLeave (server, uid, raw, since = 0)
             if (!banned)
             {
                 await db (server, 'membersBanTimeout', uid, null);
-                console.log ('[' + (d()) + '] участник ' + username + ' таймаут истёк спустя ' + onLeaveBanTimeout +
+                console.log ('[' + (d()) + '] [ban] участник ' + username + ' таймаут истёк спустя ' + onLeaveBanTimeout +
                     ' мин. (бана не было -- снимать нечего)');
                 return;
             }
@@ -6799,17 +6919,17 @@ async function handleMemberLeave (server, uid, raw, since = 0)
                 const user = await guild.members.unban (uid, 'Таймаут истёк');
                 await db (server, 'membersBanTimeout', uid, null);
                 banHistoryAdd (server, uid, 'unban');
-                console.log ('[' + (d()) + '] участник ' + username + ' разбанен (срок истёк)');
+                console.log ('[' + (d()) + '] [ban] участник ' + username + ' разбанен (срок истёк)');
             }
             catch (e)
             {
                 if (/Unknown Ban|10026|404/i.test (String (e && e.message)))
                 {
                     await db (server, 'membersBanTimeout', uid, null);
-                    console.log ('[' + (d()) + '] участник ' + username + ' уже не в бане (разбанен вручную или раньше) -- запись убрал');
+                    console.log ('[' + (d()) + '] [ban] участник ' + username + ' уже не в бане (разбанен вручную или раньше) -- запись убрал');
                 }
                 else
-                    console.error ('[' + (d()) + '] участник ' + username + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
+                    console.error ('[' + (d()) + '] [ban] участник ' + username + ' НЕ разбанен (срок истёк): ' + banWhy (e) +
                         ' -- запись оставил, сниму при следующей проверке/запуске');
             }
         });
@@ -6819,12 +6939,12 @@ async function handleMemberLeave (server, uid, raw, since = 0)
         const untilTimeout = Date.now () + onLeaveBanTimeout * 60 * 1000;
         await db (server, 'membersBanTimeout', uid, untilTimeout);
         banHistoryAdd (server, uid, 'timeout');
-        console.log ('[' + (d()) + '] участник ' + username + ' таймаут до ' + d (untilTimeout, true) +
+        console.log ('[' + (d()) + '] [ban] участник ' + username + ' таймаут до ' + d (untilTimeout, true) +
             ' (' + onLeaveBanTimeout + ' мин., бан -- только если вернётся раньше)');
         banTimerSet (server, uid, onLeaveBanTimeout * 60 * 1000, async () =>
         {
             await db (server, 'membersBanTimeout', uid, null);
-            console.log ('[' + (d()) + '] участник ' + username + ' таймаут истёк спустя ' + onLeaveBanTimeout +
+            console.log ('[' + (d()) + '] [ban] участник ' + username + ' таймаут истёк спустя ' + onLeaveBanTimeout +
                 ' мин. (не вернулся)');
         });
     }
@@ -7172,6 +7292,7 @@ async function sweepNicks (server)
             const nickNew = nickDesired (server, nick, wantTag);
             if (nickNew === nick) continue;
             const who = uuu (member);
+            nickCancel (server, member.id);
             if (wantTag)
                 await setNickLogged (member, nickNew)
                     .then (() => { added++; console.log ('[' + (d()) + '] [nick] ' + (nickHasTag (server, nick) ? 'поправил' : 'выдал') + ' ключ ' + tag + ' (sweep) ' + who + ' в канале «' + channel.name + '»'); })
@@ -7189,6 +7310,7 @@ async function sweepNicks (server)
             const nick = member.nickname || member.user.username;
             const nickNew = nickWithoutTag (server, nick);
             if (nickNew === nick) continue;
+            nickCancel (server, member.id);
             await setNickLogged (member, nickNew)
                 .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (вне голоса) ' + uuu (member)); })
                 .catch (e => console.error ('[nick][sweep] ошибка для ' + uuu (member) + ': ' + e.message));
@@ -7261,6 +7383,31 @@ function personalRoomOf (guild, catId, uid)
 // Один человек -- одна одновременная попытка создать комнату. Иначе вход в лобби,
 // деф и проверка лобби могли запустить personalRoomCreate вдвоём и создать две комнаты.
 var $personalRoomBusy = {};
+// v2.261: только что созданную комнату уборка не трогает 15 с: человек может быть ещё «в лобби» в кэше,
+// пока Discord не прислал голосовое событие о переезде. Иначе уборка удаляла комнату через секунду после
+// создания, а перевод падал с «Unknown Channel».
+const PERSONAL_ROOM_FRESH_MS = 15 * 1000;
+const $personalRoomFresh = {};
+function personalRoomFreshMark (id)
+{
+    const now = Date.now ();
+    $personalRoomFresh[String (id)] = now + PERSONAL_ROOM_FRESH_MS;
+    for (const k of Object.keys ($personalRoomFresh))
+        if ($personalRoomFresh[k] <= now) delete $personalRoomFresh[k];
+}
+function personalRoomFresh (id)
+{
+    const until = $personalRoomFresh[String (id)] || 0;
+    if (!until) return false;
+    if (until <= Date.now ()) { delete $personalRoomFresh[String (id)]; return false; }
+    return true;
+}
+// Ошибки-гонки личной комнаты: канал уже удалён (10003/10013) или человек уже не в голосе (40032).
+function personalRoomGone (e)
+{
+    const code = (e && e.code) || (e && e.rawError && e.rawError.code);
+    return code === 10003 || code === 10013 || code === 40032;
+}
 async function personalRoomCreate (server, member, lobbyId)
 {
     const guild = client.guilds.cache.get (server);
@@ -7316,6 +7463,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     )
     .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
     if (!created) return;
+    personalRoomFreshMark (created.id);
     console.log ('[' + (d()) + '] [room] создал ' + created.name + ' для ' + uuu (member));
     // запоминаю свою комнату в базе -- уборка трогает только такие каналы
     try
@@ -7325,10 +7473,16 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     catch (e) { console.error ('[room] не смог запомнить комнату ' + created.id + ': ' + e.message); }
     if (member.voice.channelId === lobbyId)
         await member.voice.setChannel (created.id)
-            .catch (e => console.error ('[room] ошибка перевода: ' + e.message));
+            .catch (e =>
+            {
+                if (personalRoomGone (e))
+                    console.log ('[' + (d()) + '] [room] в «' + created.name + '» переводить не стал: канал уже удалён или человек вышел из голоса');
+                else
+                    console.error ('[' + (d()) + '] [room] ошибка перевода: ' + oneLine ((e && e.message) || e));
+            });
     // v2.257: ключ ставит только общий порядок modNick -- и только если человек уже сидит
     // в канале, где он владелец (переезд в новую комнату тоже зовёт modNick из voiceStateUpdate).
-    await modNick (server, member).catch (console.error);
+    modNick (server, member).catch (console.error);
     await personalRoomSweep (server);
 }
 
@@ -7368,17 +7522,28 @@ async function personalRoomSweep (server)
         let busy = false;
         for (let [, vs] of guild.voiceStates.cache)
             if (vs.channelId === ch.id) { busy = true; break; }
-        if (busy) continue;
+        if (busy || personalRoomFresh (id)) continue;
+        const roomName = ch.name;
         await ch.delete ('PANDAMIA: pustoy lichny kanal')
             .then (async () =>
             {
                 // сразу убираем из кэша, не ждя события удаления от Discord: иначе
                 // personalRoomCreate ещё увидит старую комнату и не создаст новую.
                 if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
-                console.log ('[' + (d()) + '] [room] удалил пустой ' + ch.name);
+                console.log ('[' + (d()) + '] [room] удалил пустой ' + roomName);
                 await db (server, 'personalRooms', id, null).catch (() => {});
             })
-            .catch (e => console.error ('[room] ошибка удаления: ' + e.message));
+            .catch (async e =>
+            {
+                if (personalRoomGone (e))
+                {
+                    if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
+                    await db (server, 'personalRooms', id, null).catch (() => {});
+                    console.log ('[' + (d()) + '] [room] «' + roomName + '» уже удалена -- убрал запись');
+                    return;
+                }
+                console.error ('[' + (d()) + '] [room] ошибка удаления: ' + oneLine ((e && e.message) || e));
+            });
     }
 }
 
@@ -7988,6 +8153,8 @@ async function reportBotPermissions (server)
 
 async function pollMembers (server)
 {
+    if ($pollBusy[server]) return;
+    $pollBusy[server] = true;
     try
     {
         const guild = client.guilds.cache.get (server);
@@ -8004,8 +8171,20 @@ async function pollMembers (server)
                     ? 'запрос до Discord не дошёл (сеть или обход DPI) -- интент Guild Members тут ни при чём, повторю сам'
                     : 'проверь интент Guild Members в портале приложения -- без него не работают вход/выход, таймаут за выход, приветствие новичку и возврат ролей'));
             }
+            if (isNetworkError (e) && !$pollRetryTimer[server] && ($pollRetryCount[server] || 0) < POLL_RETRY_MAX)
+            {
+                $pollRetryCount[server] = ($pollRetryCount[server] || 0) + 1;
+                $pollRetryTimer[server] = setTimeout (() =>
+                {
+                    $pollRetryTimer[server] = null;
+                    if (!(SERVERS[server] && SERVERS[server].allow)) return;
+                    srvRun (server, () => pollMembers (server)).catch (() => { });
+                }, POLL_RETRY_MS);
+            }
             return;
         }
+        $pollRetryCount[server] = 0;
+        if ($pollRetryTimer[server]) { clearTimeout ($pollRetryTimer[server]); $pollRetryTimer[server] = null; }
         let previous = $membersSnapshot[server];
         const prevAt = $membersSnapshotAt[server] || 0;
         if (previous && previous.size > 5 && (current.size === 0 ||
@@ -8031,7 +8210,7 @@ async function pollMembers (server)
                     try
                     {
                         let memberUser = await resolveUser (uid, raw);
-                        console.log ('[' + (d()) + '] участник ' + uname (memberUser, raw && raw.nick) + ' ЗАШЁЛ на ' + SERVERS[server].name);
+                        console.log ('[' + (d()) + '] [member] ' + uname (memberUser, raw && raw.nick) + ' вошёл на сервер ' + SERVERS[server].name);
                         await logMemberJoinLeave (server, memberUser, true, raw && raw.nick);
                         await restoreMemberRoles (server, uid, raw);
                         await handleMemberJoin (server, uid, raw);
@@ -8045,7 +8224,7 @@ async function pollMembers (server)
                     try
                     {
                         let memberUser = await resolveUser (uid, raw);
-                        console.log ('[' + (d()) + '] участник ' + uname (memberUser, raw && raw.nick) + ' ВЫШЕЛ с ' + SERVERS[server].name);
+                        console.log ('[' + (d()) + '] [member] ' + uname (memberUser, raw && raw.nick) + ' вышел с сервера ' + SERVERS[server].name);
                         await logMemberJoinLeave (server, memberUser, false, raw && raw.nick);
                         await handleMemberLeave (server, uid, raw, prevAt);
                     }
@@ -8067,6 +8246,10 @@ async function pollMembers (server)
     catch (e)
     {
         console.error ('[pollMembers] ошибка: ' + e.message);
+    }
+    finally
+    {
+        $pollBusy[server] = false;
     }
 }
 
@@ -8821,7 +9004,7 @@ async function notifyHoster (text, opts = {})
     for (const id of ids)
     {
         try { const usr = await client.users.fetch (id); if (usr) { await sendFit (usr, text); sent++; } }
-        catch (e) { console.error ('[' + (d()) + '] письмо владельцу не ушло: ' + ((e && e.message) || e)); }
+        catch (e) { console.error ('[' + (d()) + '] [dm] письмо владельцу не ушло: ' + ((e && e.message) || e)); }
     }
     if (opts.log || OWNER_MAIL_IN_LOG)
         for (const srv of Object.keys (SERVERS))
@@ -10909,58 +11092,83 @@ async function runSelfTest ()
                         return m;
                     };
                     const mVasya = mkNickMember ('u1', 'Вася', ownCh);
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: владелец сидит в своём канале -- ключ ставится',
                         mVasya.nickname === TAG_DEFAULT + 'Вася' && mVasya.calls.length === 1, mVasya.nickname);
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: владелец в своём канале с ключом -- ник не трогаем', mVasya.calls.length === 1);
                     mVasya.voice.channel = alienCh; mVasya.voice.channelId = alienCh.id;
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: переход в канал, где не владелец, -- ключ снимается',
                         mVasya.nickname === 'Вася', mVasya.nickname);
                     mVasya.voice.channel = ownCh; mVasya.voice.channelId = ownCh.id;
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: возврат в свой канал -- ключ снова ставится',
                         mVasya.nickname === TAG_DEFAULT + 'Вася', mVasya.nickname);
                     mVasya.nickname = TAG_DEFAULT + TAG_DEFAULT + 'Вася';
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: повтор ключа в своём канале -- остаётся один',
                         mVasya.nickname === TAG_DEFAULT + 'Вася', mVasya.nickname);
                     mVasya.voice.channel = null; mVasya.voice.channelId = null;
-                    await modNick (SRV, mVasya);
+                    await modNick (SRV, mVasya, 0);
                     selfCheck ('ключ: выход из канала -- ключ снимается', mVasya.nickname === 'Вася', mVasya.nickname);
                     const mAlien = mkNickMember ('u2', TAG_DEFAULT + 'Гость', alienCh);
-                    await modNick (SRV, mAlien);
+                    await modNick (SRV, mAlien, 0);
                     selfCheck ('ключ: в чужом канале (право только у роли) -- ключ снимается',
                         mAlien.nickname === 'Гость', mAlien.nickname);
                     const mOut = mkNickMember ('u3', TAG_DEFAULT + 'Вне', null);
-                    await modNick (SRV, mOut);
+                    await modNick (SRV, mOut, 0);
                     selfCheck ('ключ: вне голосового канала -- ключ снимается', mOut.nickname === 'Вне', mOut.nickname);
                     const mSteam = mkNickMember ('u4', 'Мод', ownCh);
                     mSteam.roles.cache.set ('adm1', {});
                     setSrv ({ tag_add: true, role_admin: 'adm1' });
-                    await modNick (SRV, mSteam);
+                    await modNick (SRV, mSteam, 0);
                     selfCheck ('ключ: staff в своём канале -- ключа нет',
                         mSteam.nickname === 'Мод' && mSteam.calls.length === 0, mSteam.nickname);
                     setSrv ({ tag_add: false });
                     const mNoAdd = mkNickMember ('u1', 'Без ключа', ownCh);
-                    await modNick (SRV, mNoAdd);
+                    await modNick (SRV, mNoAdd, 0);
                     selfCheck ('ключ: tag_add выключен -- владельцу в своём канале ключ не ставится',
                         mNoAdd.nickname === 'Без ключа' && mNoAdd.calls.length === 0, mNoAdd.nickname);
                     const mOff = mkNickMember ('u5', TAG_DEFAULT + 'Бывший', ownCh);
-                    await modNick (SRV, mOff);
+                    await modNick (SRV, mOff, 0);
                     selfCheck ('ключ: tag_add выключен -- стоящий ключ снимается',
                         mOff.nickname === 'Бывший' && mOff.calls.length === 1, mOff.nickname);
                     setSrv ({ tag_add: false, tag: '★' });
                     const mSym = mkNickMember ('u6', '★' + TAG_DEFAULT + 'Чужой', ownCh);
-                    await modNick (SRV, mSym);
+                    await modNick (SRV, mSym, 0);
                     selfCheck ('ключ: tag_add выключен -- снимается только указанный символ tag',
                         mSym.nickname === TAG_DEFAULT + 'Чужой', mSym.nickname);
                     setSrv ({ tag_add: false, tag: '' });
                     const mBlank = mkNickMember ('u7', TAG_DEFAULT + 'Целый', ownCh);
-                    await modNick (SRV, mBlank);
+                    await modNick (SRV, mBlank, 0);
                     selfCheck ('ключ: пустой tag -- бот ник не трогает',
                         mBlank.nickname === TAG_DEFAULT + 'Целый' && mBlank.calls.length === 0, mBlank.nickname);
+                    {
+                        // v2.261: смена ника отложена на 2–3 с и не запускается дважды:
+                        // перед записью состояние проверяется заново, лишних смен и строк нет.
+                        setSrv ({ tag_add: true });
+                        const mDeb = mkNickMember ('u1', 'Дубль', ownCh);
+                        const p1 = modNick (SRV, mDeb, 30);
+                        const p2 = modNick (SRV, mDeb, 30);
+                        await Promise.all ([p1, p2]);
+                        selfCheck ('ключ: два вызова подряд -- ник меняется один раз',
+                            mDeb.nickname === TAG_DEFAULT + 'Дубль' && mDeb.calls.length === 1,
+                            mDeb.nickname + ' / ' + mDeb.calls.length);
+                        const mFlip = mkNickMember ('u1', 'Ушёл', ownCh);
+                        const pFlip = modNick (SRV, mFlip, 40);
+                        mFlip.voice.channel = alienCh; mFlip.voice.channelId = alienCh.id;
+                        await pFlip;
+                        selfCheck ('ключ: пока ждём, человек ушёл в чужой канал -- ключ не ставится',
+                            mFlip.nickname === 'Ушёл' && mFlip.calls.length === 0, mFlip.nickname);
+                        const mBack = mkNickMember ('u1', 'Назад', ownCh);
+                        const pBack = modNick (SRV, mBack, 40);
+                        mBack.nickname = TAG_DEFAULT + 'Назад';
+                        await modNick (SRV, mBack, 0);
+                        await pBack;
+                        selfCheck ('ключ: пока ждём, ключ уже поставили -- второй раз не трогаем',
+                            mBack.nickname === TAG_DEFAULT + 'Назад' && mBack.calls.length === 0, mBack.nickname);
+                    }
                 }
                 {
                     // v2.257: уборка снимает ключ у того, кто вне голоса, и не трогает
@@ -13383,8 +13591,8 @@ async function playRestClick (interaction, guildId, m, id, ctx)
     }
     catch (err)
     {
-        console.log ('[' + (d()) + '] [music] (кто: ' +
-            ((ctx && ctx.actorName) || interaction.user.username) + ') остаток плейлиста взять не вышло: ' +
+        console.log ('[' + (d()) + '] [music] ' +
+            ((ctx && ctx.actorName) || interaction.user.username) + ' не смог взять остаток плейлиста: ' +
             oneLine ((err && err.message) || err));
         const left = Math.max (1, rec.total - rec.taken);
         return await plrestReply (interaction, '❌ Не смог взять остаток (`' + clipped (rec.url, 60) +
@@ -18096,7 +18304,7 @@ async function playSearchClick (interaction, kind, tk)
     }
     catch (e)
     {
-        console.error ('[' + (d()) + '] [music] (кто: ' + who + ') выбор из поиска не добавился: ' +
+        console.error ('[' + (d()) + '] [music] у ' + who + ' выбор из поиска не добавился: ' +
             oneLine ((e && e.message) || e));
         try
         {
@@ -22542,7 +22750,7 @@ async function joinMusicChannel (interaction)
         {
             const title = m.current.title || 'трек';
             const authorName = m.current.byName || u (m.current.byId);
-            console.log ('[' + (d()) + '] [music] (кто: ' + whoCall + ') /join отклонён: играю для автора трека ' +
+            console.log ('[' + (d()) + '] [music] ' + whoCall + ': /join отклонён -- играю для автора трека ' +
                 authorName + ' в ' + mineName0);
             return interaction.reply
             ({
@@ -22555,8 +22763,8 @@ async function joinMusicChannel (interaction)
         if (humansInChannel (guildId, myChId) > 0)
         {
             stoleNote = '🎧 В ' + mineName0 + ' оставались слушатели -- теперь они без музыки';
-            console.log ('[' + (d()) + '] [music] (кто: ' + whoCall + ') /join увёл бота из ' + mineName0 +
-                ' (автора трека там нет, но слушатели оставались)');
+            console.log ('[' + (d()) + '] [music] ' + whoCall + ' увёл бота из ' + mineName0 +
+                ' командой /join (автора трека там нет, но слушатели оставались)');
         }
     }
     connectTo (interaction);
@@ -23126,7 +23334,7 @@ function logQueueAction (interaction, who)
 {
     const cid = interaction.customId || '';
     if (!/^q:/.test (cid)) return;
-    console.log ('[' + (d()) + '] [btn] ' + whoText (who) + queueActionName (cid) +
+    console.log ('[' + (d()) + '] [btn] ' + whoText (who) + 'нажал ' + queueActionName (cid) +
         (interaction.channel && interaction.channel.name ? ' @ #' + interaction.channel.name : ''));
 }
 
@@ -23479,7 +23687,7 @@ client.on ('interactionCreate', async (interaction) =>
                 (srcBack ? ' (спрашиваю ' + srcBack + ')' : ' (спрашиваю YouTube)') + '...', components: [] });
             const res = await historyReAdd (guildId, mHre[1], interaction.user.id,
                 interaction.user.username, interaction.channelId);
-            console.log ('[' + (d()) + '] [music] (кто: ' + who + ') поставил пачку из /history заново: ' +
+            console.log ('[' + (d()) + '] [music] ' + who + ' поставил пачку из /history заново: ' +
                 (res.ok ? 'ок' : 'не вышло'));
             queueMsgRedraw (guildId, 300).catch (() => {});
             return interaction.editReply ({ content: (res.ok ? '' : '⚠️ ') + res.text });
@@ -23504,7 +23712,7 @@ client.on ('interactionCreate', async (interaction) =>
                 (isScUrl (addr) ? ' (спрашиваю SoundCloud)' : ' (спрашиваю YouTube)') + '...', components: [] });
             const one = await historyReAddOne (guildId, addr, interaction.user.id,
                 interaction.user.username, interaction.channelId);
-            console.log ('[' + (d()) + '] [music] (кто: ' + who + ') взял из пачки /history один трек: ' +
+            console.log ('[' + (d()) + '] [music] ' + who + ' взял из пачки /history один трек: ' +
                 (one.ok ? 'ок' : 'не вышло'));
             queueMsgRedraw (guildId, 300).catch (() => {});
             return interaction.editReply ({ content: (one.ok ? '' : '⚠️ ') + one.text });
@@ -23917,7 +24125,7 @@ client.on ('interactionCreate', async (interaction) =>
                 res = queueRemove (guildId, tailSel, who, ctx);
             else
             {
-                console.log ('[' + (d()) + '] [btn] ' + whoText (who) + 'кнопка /queue из старого сообщения (' + cid + ') -- отвечаю, что меню устарело');
+                console.log ('[' + (d()) + '] [btn] ' + whoText (who) + 'нажал кнопку /queue из старого сообщения (' + cid + ') -- отвечаю, что меню устарело');
                 return interaction.reply
                 ({
                     content: '⏳ Эта кнопка устарела -- сообщение /queue обновлялось после неё. Вызови `/queue` заново.',
@@ -23953,7 +24161,7 @@ client.on ('interactionCreate', async (interaction) =>
         const fromSource = s.pipe_channel_source && msg.channel && msg.channel.id === s.pipe_channel_source;
         if (fromSource)
             await msg.delete ().catch (e => console.error ('[' + (d()) + '] [pipe] не смог удалить оригинал: ' + e.message));
-        console.log ('[' + (d()) + '] [pipe] (кто: ' + who + ') переслал сообщение ' +
+        console.log ('[' + (d()) + '] [pipe] ' + who + ' переслал сообщение ' +
             (msg.member ? uuu (msg.member) : (msg.author ? msg.author.username : '?')) + ' -> ' + (relay.channel.name ? '#' + relay.channel.name : to) +
             (relay.files ? ' + вложение' : '') + (relay.text ? ': ' + oneLine (relay.text, 120) : '') +
             (fromSource ? ' (оригинал удалён)' : ' (оригинал оставлен)'));
@@ -24086,7 +24294,7 @@ client.on ('interactionCreate', async (interaction) =>
                 content: text || undefined,
                 files: file ? [{ attachment: file.url, name: file.name || 'файл' }] : [],
             });
-            console.log ('[' + (d()) + '] [pipe] (кто: ' + who + ') объявление -> ' + (ch.name ? '#' + ch.name : target.id) +
+            console.log ('[' + (d()) + '] [pipe] ' + who + ' опубликовал объявление -> ' + (ch.name ? '#' + ch.name : target.id) +
                 (file ? ' + вложение' : '') + (text ? ': ' + oneLine (text, 120) : ''));
             return interaction.editReply ('📣 Опубликовано ' + (target.id === interaction.channelId
                 ? 'в этом канале'
@@ -24122,7 +24330,7 @@ client.on ('interactionCreate', async (interaction) =>
                 content: text || undefined,
                 files: file ? [{ attachment: file.url, name: file.name || 'файл' }] : [],
             });
-            console.log ('[' + (d()) + '] [dm] (кто: ' + who + ') ЛС -> ' + memberNameOf (interaction.guildId, target.id, target) +
+            console.log ('[' + (d()) + '] [dm] ' + who + ' написал в ЛС ' + memberNameOf (interaction.guildId, target.id, target) +
                 (file ? ' + вложение' : '') + (text ? ': ' + oneLine (text, 120) : ''));
             return interaction.editReply ('✉️ Отправил ЛС: ' + u (target.id));
         }
@@ -24217,7 +24425,7 @@ client.on ('interactionCreate', async (interaction) =>
         const active = (until && until > Date.now ())
             ? ' Активное наказание НЕ тронуто -- снять его можно `/unban`.' : '';
         const who = interaction.member ? uuu (interaction.member) : interaction.user.username;
-        console.log ('[' + (d()) + '] [forget] (кто: ' + who + ') удалил данные ' + memberNameOf (server, target.id, target) +
+        console.log ('[' + (d()) + '] [forget] ' + who + ' удалил данные ' + memberNameOf (server, target.id, target) +
             ' \`' + target.id + '\`: ' + (had.length ? had.join (', ') : 'нечего было удалять'));
         return interaction.editReply ('🧽 Данные ' + u (target.id) + ' удалены: ' +
             (had.length ? had.join (', ') : 'нечего было удалять') + '.' + active);
@@ -24235,9 +24443,9 @@ client.on ('interactionCreate', async (interaction) =>
         let text = '';
         try { text = await myDataReport (interaction.guildId, user, self); }
         catch (e) { return interaction.editReply ('⚠️ Не смог собрать отчёт: `' + oneLine (e.message, 150) + '`'); }
-        console.log ('[' + (d()) + '] [data] (кто: ' +
+        console.log ('[' + (d()) + '] [data] ' +
             (interaction.member ? uuu (interaction.member) : interaction.user.username) +
-            ') посмотрел, что бот помнит о ' + memberNameOf (interaction.guildId, user.id, user) + (self ? ' (о себе)' : '') + ' -- отчёт выдан');
+            ' посмотрел, что бот помнит о ' + memberNameOf (interaction.guildId, user.id, user) + (self ? ' (о себе)' : '') + ' -- отчёт выдан');
         return interaction.editReply ({ content: clipText (text, 1900) });
     }
     if (name === 'lobby')
@@ -24275,7 +24483,7 @@ client.on ('interactionCreate', async (interaction) =>
         await db (server, 'lobbies', ch.id, { at: Date.now (), by: String (interaction.user.id) })
             .catch (e => console.error ('[lobby] /lobby: не смог запомнить лобби ' + ch.id + ': ' + e.message));
         const who = interaction.member ? uuu (interaction.member) : interaction.user.username;
-        console.log ('[' + (d()) + '] [lobby] (кто: ' + who + ') /lobby: создал лобби ' + ch.name + ' (' + ch.id + ') ' +
+        console.log ('[' + (d()) + '] [lobby] ' + who + ' создал лобби ' + ch.name + ' (' + ch.id + ') ' +
             (cat ? 'в категории «' + cat.name + '»' : 'в корне'));
         return interaction.editReply ('✅ Лобби создано: <#' + ch.id + '> ' + (cat ? 'в категории «' + cat.name + '»' : 'в корне') + '.\n' +
             'Заход в него создаёт человеку личную комнату на этом уровне. Категорию лобби можно сменить переносом канала -- комнаты будут создаваться там же, где лобби. Ещё одно лобби -- ещё раз `/lobby`.');
@@ -24289,7 +24497,7 @@ client.on ('interactionCreate', async (interaction) =>
         await interaction.deferReply ({ flags: MessageFlags.Ephemeral });
         const who = interaction.member ? uuu (interaction.member) : interaction.user.username;
         const oldKeys = DB_KEYS.slice ();
-        console.log ('[' + (d()) + '] [db] (кто: ' + who + ') /rekey: перешифровываю базу новым ключом');
+        console.log ('[' + (d()) + '] [db] ' + who + ' запустил /rekey: перешифровываю базу новым ключом');
         const newKey = crypto.randomBytes (32);
         if (!rekeyJournalWrite ({at: Date.now (), pid: process.pid, from: who}))
             return interaction.editReply ('⚠️ Перешифровку не начинаю: не удалось записать журнал `db_rekey.journal` в папке бота -- если процесс закрыть в середине, часть записей осталась бы под ключом, которого нет в `config.json`. Проверь права на папку и повтори `/rekey`.');
@@ -24314,7 +24522,7 @@ client.on ('interactionCreate', async (interaction) =>
         console.log (' [db] сохрани его отдельно: без этого ключа записи базы не читаются.');
         console.log (' [db] в файл лога ключ не пишу -- он есть только в этом окне консоли.');
         console.log ('='.repeat (62) + '\n');
-        console.log ('[' + (d()) + '] [db] (кто: ' + who + ') /rekey готов: ' + sum);
+        console.log ('[' + (d()) + '] [db] ' + who + ' завершил /rekey: ' + sum);
         return interaction.editReply ('🔐 База перешифрована новым ключом.\n' + sum +
             '\nНовый ключ ' + (run.saved ? 'уже вписан в `config.json` (`db_key`), прежний оставлен запасным (`db_key_prev`)'
                 : '**вписать в `config.json` не удалось** -- возьми его из консоли бота (он же лежит в `db_key_pending`)') +
