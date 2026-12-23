@@ -2886,9 +2886,20 @@ async function db (server, namespace, id, value = undefined, item = undefined)
         }
 }
 
+// v2.276: закрытый сокет голоса при переподключении -- не поломка: только строка в лог, без файла сбоя.
+function crashIsVoiceClosed (e)
+{
+    return /Cannot perform IP discovery\s*-\s*socket closed/i.test (String ((e && e.message) || e));
+}
 process.on ('unhandledRejection', e =>
 {
-    console.error ('[' + (d()) + '] [unhandledRejection] ' + String ((e && e.message) || e).slice (0, 300));
+    const msg = String ((e && e.message) || e).slice (0, 300);
+    if (crashIsVoiceClosed (e))
+    {
+        console.log ('[' + (d()) + '] [voice] сокет голоса закрылся во время замера (не сбой): ' + msg);
+        return;
+    }
+    console.error ('[' + (d()) + '] [unhandledRejection] ' + msg);
     const p = crashIncident ('unhandledRejection', e, 'бот продолжает работу -- это необработанный промис, а не падение');
     if (p) console.error ('[' + (d()) + '] [crash] отчёт о сбое: ' + p);
 });
@@ -10751,6 +10762,9 @@ async function runSelfTest ()
                     setSrv ({ show_owner_hoster: false, owner_server: 'не id' });
                     selfCheck ('контакты: только неверные значения -- администрации сервера',
                         contactsText (SRV) === 'администрации сервера', contactsText (SRV));
+                    selfCheck ('сбой: закрытый сокет голоса при замере -- не повод для отчёта',
+                        crashIsVoiceClosed (new Error ('Cannot perform IP discovery - socket closed')) === true &&
+                        crashIsVoiceClosed (new Error ('что-то другое')) === false);
                     if (OWNER_HOSTER)
                     {
                         setSrv ({ show_owner_hoster: true, owner_server: [OWNER_HOSTER, idA, OWNER_HOSTER] });
@@ -16712,7 +16726,9 @@ if (musicNetTick.unref) musicNetTick.unref ();
 // вернулся в норму» через несколько секунд. Поэтому считаю только СВЕЖИЕ значения, а про беду говорю,
 // когда она держится минуту. Переподключился -- одно письмо о том, что переподключился, без пары.
 const MEDIA_PROBE_MS = 5000;
-const MEDIA_PROBE_MISS = 3;                     // столько подряд без ответа -- медиа-путь пропал
+const MEDIA_PROBE_MISS = 3;                     // столько подряд без ответа -- медиа-путь под вопросом
+const MEDIA_CONFIRM_PROBE_MS = 900;             // v2.276: быстрые повторные проверки, когда ответ пропал
+const MEDIA_CONFIRM_N = 3;                      // столько быстрых проверок без ответа -- медиа-путь точно пропал
 const MEDIA_PING_HIGH_MS = 400;                 // мой медиа-пинг выше -- уже тревожно
 const MEDIA_PING_HIGH_N = 2;                    // столько замеров подряд -- уже тревожно
 const MEDIA_WS_HIGH_MS = 1200;                  // пинг служебного канала голоса выше -- уже тревожно
@@ -16750,9 +16766,11 @@ function mediaProbeState (m, now)               // мое состояние с�
     const old = v || null;
     v = m.vprobe = { sock: sock, counter: MEDIA_COUNTER_START, at: now, misses: 0, high: 0, sentAt: 0,
         ping: null, lastOkAt: 0, trouble: false, troubleAt: 0, troubleWhy: '', good: 0, warned: 0, warnedAt: 0,
-        healAt: 0, heals: 0, gaveUp: 0, wsHigh: 0, wsPing: null, wsMissed: 0, wsSeenPing: 0, wsSeenAt: 0, gotOk: 0 };
+        healAt: 0, heals: 0, gaveUp: 0, wsHigh: 0, wsPing: null, wsMissed: 0, wsSeenPing: 0, wsSeenAt: 0, gotOk: 0,
+        confirming: false, confirmFail: false, confirmLeft: 0, confirmTimer: null };
     if (old)
     {
+        if (old.confirmTimer) clearTimeout (old.confirmTimer);
         v.trouble = old.trouble;
         v.troubleAt = old.troubleAt;
         v.troubleWhy = old.troubleWhy;
@@ -16775,12 +16793,18 @@ function mediaProbeState (m, now)               // мое состояние с�
                 {
                     if (!msg || msg.length !== 74 || msg.readUInt16BE (0) !== 2) return;
                     if (msg.readUInt32BE (4) !== v.counter) return;
+                    const wasConfirming = v.confirming;
                     v.ping = Math.max (0, Date.now () - (v.sentAt || Date.now ()));
                     v.lastOkAt = Date.now ();
                     v.sentAt = 0;
                     v.misses = 0;
+                    v.confirmFail = false;
+                    mediaConfirmStop (v);
                     v.high = (v.ping >= MEDIA_PING_HIGH_MS) ? (v.high + 1) : 0;
                     mediaProbeOk++;
+                    if (wasConfirming)
+                        console.log ('[' + (d()) + '] [music] медиа-путь ответил на быстрой проверке: ' + v.ping + ' мс -- переподключение не нужно' +
+                            mediaWsPingNote (v));
                     if (!v.gotOk)                    // один раз на подключение: видно, что сторож не слеп
                     {
                         v.gotOk = 1;
@@ -16800,7 +16824,25 @@ function mediaProbeState (m, now)               // мое состояние с�
     return v;
 }
 
-function mediaProbeUdp (m, now, v)              // замер медиа-пути: послать пинг, если есть куда слать
+function mediaProbeSend (m, v)                  // один запрос discovery медиа-адресу
+{
+    const st = m.connection && m.connection.state;
+    const net = (st && st.networking && st.networking.state) || {};
+    const udp = net.udp;
+    if (!udp || !udp.socket || !udp.remote || !udp.remote.ip || !udp.remote.port) return false;
+    v.counter = (v.counter >= 0xFFFFFF00) ? MEDIA_COUNTER_START : (v.counter + 1);
+    const packet = Buffer.alloc (74);            // discovery: тип 1, длина 70, дальше моё число вместо ssrc
+    packet.writeUInt16BE (1, 0);
+    packet.writeUInt16BE (70, 2);
+    packet.writeUInt32BE (v.counter, 4);
+    v.sentAt = Date.now ();
+    mediaProbeTries++;
+    try { udp.socket.send (packet, udp.remote.port, udp.remote.ip, () => { }); }
+    catch (e) { v.sentAt = 0; return false; }
+    return true;
+}
+
+function mediaProbeUdp (m, now, v)              // плановый замер медиа-пути раз в MEDIA_PROBE_MS
 {
     const st = m.connection && m.connection.state;
     const net = (st && st.networking && st.networking.state) || {};
@@ -16811,16 +16853,47 @@ function mediaProbeUdp (m, now, v)              // замер медиа-пут�
         if ((now - v.sentAt) <= 2 * MEDIA_PROBE_MS) { v.misses++; v.high = 0; }
         v.sentAt = 0;
     }
-    v.counter = (v.counter >= 0xFFFFFF00) ? MEDIA_COUNTER_START : (v.counter + 1);
-    const packet = Buffer.alloc (74);            // discovery: тип 1, длина 70, дальше моё число вместо ssrc
-    packet.writeUInt16BE (1, 0);
-    packet.writeUInt16BE (70, 2);
-    packet.writeUInt32BE (v.counter, 4);
-    v.sentAt = now;
-    mediaProbeTries++;
-    try { udp.socket.send (packet, udp.remote.port, udp.remote.ip, () => { }); }
-    catch (e) { v.sentAt = 0; v.misses++; }
+    if (!mediaProbeSend (m, v)) { v.misses++; return false; }
     return true;
+}
+
+function mediaConfirmStop (v)
+{
+    if (v.confirmTimer) { clearTimeout (v.confirmTimer); v.confirmTimer = null; }
+    v.confirming = false;
+    v.confirmLeft = 0;
+}
+
+// v2.276: медиа-пинг пропал -- сначала несколько быстрых проверок; переподключаюсь,
+// только если ни одна не получила ответа.
+function mediaConfirmStart (m, v)
+{
+    if (v.confirming || v.confirmFail) return;
+    v.confirming = true;
+    v.confirmLeft = MEDIA_CONFIRM_N;
+    const step = () =>
+    {
+        v.confirmTimer = null;
+        if (!v.confirming) return;
+        if (v.confirmLeft <= 0)
+        {
+            v.confirming = false;
+            v.confirmFail = true;
+            return;
+        }
+        v.confirmLeft--;
+        if (!mediaProbeSend (m, v)) { v.confirming = false; return; }
+        v.confirmTimer = setTimeout (step, MEDIA_CONFIRM_PROBE_MS);
+    };
+    step ();
+}
+
+function mediaWsPingNote (v)                    // пинг служебного канала голоса для лога и писем
+{
+    const p = Number (v && v.wsPing);
+    if (!(p > 0)) return '';
+    return '; пинг служебного канала ' + p + ' мс' +
+        (v.wsMissed ? ', пропущено проверок связи: ' + v.wsMissed : '');
 }
 
 function mediaTroubleWhy (v, udpLost, udpSlow, wsLost, wsSlow)
@@ -16939,7 +17012,12 @@ function mediaWatchRun (now)
         v.wsMissed = ws ? Math.max (0, Number (ws.missedHeartbeats) || 0) : 0;
         if ((now - v.at) < MEDIA_GRACE_MS) continue;            // только вошли -- даю связи устояться
         const udpLive = mediaProbeOk > 0 && !mediaWatchOff;     // медиа-пинг вообще отвечал хоть раз
-        const udpLost = udpLive && v.misses >= MEDIA_PROBE_MISS;
+        let udpLost = udpLive && v.misses >= MEDIA_PROBE_MISS;
+        if (udpLost && !v.confirmFail)
+        {
+            mediaConfirmStart (m, v);               // быстрые повторы: вдруг связь ответит сама
+            udpLost = false;                        // тревогу и переподключение -- только после них
+        }
         const udpSlow = udpLive && v.high >= MEDIA_PING_HIGH_N;
         // Одна пропущенная проверка связи -- ещё не беда: такое бывает от шума сети и само проходит к
         // следующему замеру (владелец видел такие ложные письма по три раза подряд). Бью тревогу со
@@ -16956,7 +17034,8 @@ function mediaWatchRun (now)
                 v.trouble = false;
                 v.good = 0;
                 console.log ('[' + (d()) + '] [music] голосовой канал снова в норме' +
-                    (v.ping ? ' (медиа-пинг ' + v.ping + ' мс)' : (v.wsPing ? ' (пинг служебного канала ' + v.wsPing + ' мс)' : '')) +
+                    (v.ping ? ' (медиа-пинг ' + v.ping + ' мс)' : '') +
+                    (v.wsPing ? ' (пинг служебного канала ' + v.wsPing + ' мс)' : '') +
                     (v.heals ? ', после моего переподключения' : ''));
                 if (v.warned)                           // отбой -- только если о беде вообще сообщал
                     notifyHoster ('✅ Голосовой канал вернулся в норму. Место в треке и очередь целы.').catch (() => { });
@@ -16979,7 +17058,7 @@ function mediaWatchRun (now)
             v.trouble = true;
             v.troubleAt = now;
             v.troubleWhy = why;
-            console.log ('[' + (d()) + '] [music] ' + why + ' -- музыка вот-вот оборвётся' +
+            console.log ('[' + (d()) + '] [music] ' + why + mediaWsPingNote (v) + ' -- музыка вот-вот оборвётся' +
                 (willHeal ? ', пробую переподключиться сам (место в треке помню)' : '; пока слежу, вдруг выправится сама'));
         }
         // Письмо -- только если беда держится: короткий всплеск сети не повод писать владельцу.
@@ -21565,12 +21644,15 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
             lines.push ('⏸ На паузе: в канале нет слушателей -- продолжу, когда кто-нибудь зайдёт');
         const vp = voicePingNow (m);
         const vch = (m.connection && m.connection.joinConfig) ? m.connection.joinConfig.channelId : '';
+        const wsP = (m.vprobe && Number (m.vprobe.wsPing) > 0) ? Number (m.vprobe.wsPing) : null;
         if (m.connection)
             lines.push ('🔊 Голос: ' + (m.connection.state && m.connection.state.status === VoiceConnectionStatus.Ready ? 'связь держится' : 'связь не держится') +
                 (vch ? ' (канал «' + (((await voiceChannelFor (vch, false)) || {}).name || vch) + '»)' : '') +
                 (vp && typeof vp.udp === 'number' ? '; к медиа-адресу пакеты ходят и возвращаются (пинг ' + vp.udp + ' мс)' :
                     (m.vprobe && m.vprobe.trouble ? '; голосовой канал нездоров (сторож заметил) -- вот-вот может оборваться' :
                         '; медиа-путь сейчас не измерен (замеряю сам, пока играет музыка)')) +
+                (wsP !== null ? '; служебный канал голоса: пинг ' + wsP + ' мс' +
+                    (m.vprobe.wsMissed ? ' (пропущено проверок связи: ' + m.vprobe.wsMissed + ')' : '') : '') +
                 (owner ? ' -- кнопка ниже проверит его по-настоящему' : ''));
         if (m.connection)
         {
@@ -21583,6 +21665,8 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
             if (typeof my.ping === 'number' && (Date.now () - (my.lastOkAt || 0)) < MEDIA_FRESH_MS)
                 lines.push ('🕵 Мой замер медиа-пути: ' + my.ping + ' мс, последний ответ ' +
                     fmtAgo (Date.now () - (my.lastOkAt || Date.now ())) + ' назад');
+            else if (my.confirming)
+                lines.push ('🕵 Мой замер медиа-пути: ответа нет -- идут быстрые проверки; переподключусь, только если не ответит');
             else if (my.trouble)
                 lines.push ('🕵 Мой замер медиа-пути: ответа нет уже ' + my.misses + ' ' +
                     plural (my.misses, 'замер', 'замера', 'замеров') + ' подряд -- ' +
