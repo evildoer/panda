@@ -1,4 +1,4 @@
-﻿# Обход DPI с самоподбором: берёт движок zapret (winws.exe + WinDivert) и перебирает стратегии,
+﻿# Обход DPI с самоподбором: берёт движок zapret (winws2.exe из 2.0.0 или старый winws.exe + WinDivert) и перебирает стратегии,
 # оставляя ту, при которой работают И YouTube, И шлюз Discord.
 # Запускается из любой папки на любой машине: если движка нет -- скачает сам (в zapret-work рядом с собой).
 #
@@ -56,7 +56,7 @@ if (-not (Test-Path $Work)) { New-Item -ItemType Directory -Path $Work -Force | 
 $LogPath = Join-Path $Work 'zapret-pick.log'
 $ChosenBat = Join-Path $Work 'zapret-chosen.bat'
 $Repo = 'Flowseal/zapret-discord-youtube'
-$FallbackTag = '1.10.3'
+$FallbackTag = '2.0.0'
 
 function W($m)
 {
@@ -72,19 +72,37 @@ function IsAdmin
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Get-EnginePath($p)
+{
+    if (-not $p) { return '' }
+    $e2 = Join-Path $p 'bin\winws2.exe'
+    if (Test-Path $e2) { return $e2 }
+    $e1 = Join-Path $p 'bin\winws.exe'
+    if (Test-Path $e1) { return $e1 }
+    return ''
+}
+
 function Test-EngineDir($p)
 {
-    if (-not $p) { return $false }
-    return (Test-Path (Join-Path $p 'bin\winws.exe'))
+    return [bool](Get-EnginePath $p)
+}
+
+function Find-EngineSubdir($root, $filter = '')
+{
+    if (-not $root -or -not (Test-Path $root)) { return '' }
+    if ($filter) { $dirs = @(Get-ChildItem -Path $root -Directory -Filter $filter -ErrorAction SilentlyContinue | Where-Object { Test-EngineDir $_.FullName }) }
+    else { $dirs = @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Where-Object { Test-EngineDir $_.FullName }) }
+    foreach ($d in $dirs) { if (Test-Path (Join-Path $d.FullName 'bin\winws2.exe')) { return $d.FullName } }
+    if ($dirs.Count -gt 0) { return $dirs[0].FullName }
+    return ''
 }
 
 # ---------- движок: принести самому, если его нет ----------
 function Fetch-Engine([bool]$Force)
 {
     if ($Force -and (Test-Path $ZapretRoot)) { Remove-Item -Path $ZapretRoot -Recurse -Force -ErrorAction SilentlyContinue }
-    $found = Get-ChildItem -Path $ZapretRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-EngineDir $_.FullName } | Select-Object -First 1
-    if ($found) { return $found.FullName }
+    $found = Find-EngineSubdir $ZapretRoot
+    if ($found) { return $found }
 
     $tag = $FallbackTag
     try
@@ -110,10 +128,9 @@ function Fetch-Engine([bool]$Force)
             if (Test-Path $ZapretRoot) { Remove-Item -Path $ZapretRoot -Recurse -Force -ErrorAction SilentlyContinue }
             New-Item -ItemType Directory -Path $ZapretRoot -Force | Out-Null
             Expand-Archive -Path $zip -DestinationPath $ZapretRoot -Force -ErrorAction Stop
-            $found = Get-ChildItem -Path $ZapretRoot -Directory -ErrorAction SilentlyContinue |
-                Where-Object { Test-EngineDir $_.FullName } | Select-Object -First 1
-            if ($found) { W ('движок на месте: ' + $found.FullName); return $found.FullName }
-            W 'в архиве нет bin\winws.exe -- беру другой источник'
+            $found = Find-EngineSubdir $ZapretRoot
+            if ($found) { W ('движок на месте: ' + $found); return $found }
+            W 'в архиве нет bin\winws2.exe (или старого bin\winws.exe) -- беру другой источник'
         }
         catch { W ('не вышло (' + $_.Exception.Message + ')') }
     }
@@ -125,9 +142,8 @@ function Find-ZapretDir
 {
     if ($ZapretDir -and (Test-EngineDir $ZapretDir)) { return (Resolve-Path $ZapretDir).Path }
     if (Test-EngineDir $ZapretRoot) { return $ZapretRoot }
-    $found = Get-ChildItem -Path $ZapretRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-EngineDir $_.FullName } | Select-Object -First 1
-    if ($found) { return $found.FullName }
+    $found = Find-EngineSubdir $ZapretRoot
+    if ($found) { return $found }
 
     $tries = @(
         (Join-Path $Here 'zapret'),
@@ -139,8 +155,8 @@ function Find-ZapretDir
     foreach ($root in @((Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Downloads'), 'C:\'))
     {
         if (-not (Test-Path $root)) { continue }
-        $hit = Get-ChildItem -Path $root -Directory -Filter 'zapret*' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($hit -and (Test-EngineDir $hit.FullName)) { return $hit.FullName }
+        $hit = Find-EngineSubdir $root 'zapret*'
+        if ($hit) { return $hit }
     }
     return ''
 }
@@ -231,11 +247,63 @@ function Test-DiscordApi
     catch { return $false }
 }
 
+# ---------- настройки из utils (game filter и YouTube WS, как их читает service.bat) ----------
+function Get-GameFilterSettings($dir)
+{
+    $mode = 'disabled'; $tcp = '1024-65535'; $udp = '1024-65535'
+    $f = Join-Path $dir 'utils\game_filter.enabled'
+    if (Test-Path $f)
+    {
+        foreach ($line in (Get-Content -Path $f -ErrorAction SilentlyContinue))
+        {
+            if ($line -match '^\s*mode=(.+?)\s*$') { $mode = $Matches[1].ToLower() }
+            elseif ($line -match '^\s*tcp=(.+?)\s*$') { $tcp = $Matches[1] }
+            elseif ($line -match '^\s*udp=(.+?)\s*$') { $udp = $Matches[1] }
+        }
+    }
+    $gf = '12'; $gt = '12'; $gu = '12'
+    if ($mode -eq 'all') { $gf = $tcp; $gt = $tcp; $gu = $udp }
+    elseif ($mode -eq 'tcp') { $gf = $tcp; $gt = $tcp; $gu = '12' }
+    elseif ($mode -eq 'udp') { $gf = $udp; $gt = '12'; $gu = $udp }
+    return @{ Game = $gf; TCP = $gt; UDP = $gu }
+}
+
+function Get-YoutubeWsSettings($dir)
+{
+    $mode = 'ws-disorder'
+    $f = Join-Path $dir 'utils\youtube_ws.enabled'
+    if (Test-Path $f)
+    {
+        foreach ($line in (Get-Content -Path $f -ErrorAction SilentlyContinue))
+        {
+            if ($line -match '^\s*mode=([a-z0-9-]+)\s*$') { $mode = $Matches[1].ToLower() }
+        }
+    }
+    if ($mode -eq 'disabled') { return @{ Options = ''; Profile = '' } }
+    $actions = '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero'
+    $extra = ''
+    if ($mode -eq 'ws-fake')
+    {
+        $actions = '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero'
+        $extra = ' --blob=gz:0x00000000'
+    }
+    elseif ($mode -eq 'ws-disorder2')
+    {
+        $actions = '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero'
+    }
+    $options = '--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@..\lua\wssize-compensate.lua --lua-init=@..\lua\wssize-retry.lua' + $extra
+    $profile = '--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello ' + $actions + ' --new'
+    return @{ Options = $options; Profile = $profile }
+}
+
 # ---------- пресеты из папки zapret ----------
 function Get-Strategies($dir)
 {
     $bin = (Join-Path $dir 'bin') + '\'
     $lists = (Join-Path $dir 'lists') + '\'
+    $lua = (Join-Path $dir 'lua') + '\'
+    $gf = Get-GameFilterSettings $dir
+    $ws = Get-YoutubeWsSettings $dir
     $out = @()
     foreach ($f in (Get-ChildItem -Path $dir -Filter 'general*.bat' -File -ErrorAction SilentlyContinue))
     {
@@ -243,26 +311,36 @@ function Get-Strategies($dir)
         $lines = @(Get-Content -Path $f.FullName -ErrorAction SilentlyContinue)
         $joined = ''
         $started = $false
+        $cont = $false
         foreach ($raw in $lines)
         {
             $t = $raw.Trim()
             if (-not $started)
             {
-                if ($t -match '(?i)^start\s+"zapret') { $started = $true; $t = ($t -replace '(?i)^start\s+"[^"]*"\s*', ''); $t = ($t -replace '(?i)^/min\s*', '') }
+                if ($t -match '(?i)^start\s+"') { $started = $true; $t = ($t -replace '(?i)^start\s+"[^"]*"\s*', ''); $t = ($t -replace '(?i)^/min\s*', '') }
                 else { continue }
+            }
+            if ($t -eq '')
+            {
+                if ($cont) { continue }   # пустая строка внутри переноса (^) не обрывает разбор
+                break
             }
             $more = $t.EndsWith('^')
             $t = $t.TrimEnd('^').Trim()
-            $joined += ' ' + $t
+            if ($t) { $joined += ' ' + $t }
+            $cont = $more
             if (-not $more) { break }
         }
-        if ($joined -notmatch '(?i)winws\.exe') { continue }
-        $wargs = ($joined -replace '(?is)^.*?winws\.exe', '').Trim()
-        $wargs = $wargs -replace '%BIN%', $bin
-        $wargs = $wargs -replace '%LISTS%', $lists
-        $wargs = $wargs -replace '%GameFilterTCP%', ''
-        $wargs = $wargs -replace '%GameFilterUDP%', ''
-        $wargs = $wargs -replace '%GameFilter%', ''
+        if ($joined -notmatch '(?i)winws2?\.exe') { continue }
+        $wargs = ($joined -replace '(?is)^.*?winws2?\.exe"?', '').Trim()
+        $wargs = $wargs.Replace('%BIN%', $bin)
+        $wargs = $wargs.Replace('%LISTS%', $lists)
+        $wargs = $wargs.Replace('%LUA%', $lua)
+        $wargs = $wargs.Replace('%YoutubeWSOptions%', $ws.Options)
+        $wargs = $wargs.Replace('%YoutubeWSProfile%', $ws.Profile)
+        $wargs = $wargs.Replace('%GameFilterTCP%', $gf.TCP)
+        $wargs = $wargs.Replace('%GameFilterUDP%', $gf.UDP)
+        $wargs = $wargs.Replace('%GameFilter%', $gf.Game)
         if ($wargs -match '%') { continue }   # остались нераскрытые переменные -- пресет пропускаю
         $out += [pscustomobject]@{ Name = $f.BaseName; Args = $wargs }
     }
@@ -272,12 +350,12 @@ function Get-Strategies($dir)
 # ---------- управление движком ----------
 function Stop-Bypass
 {
-    foreach ($svc in @('zapret', 'winws', 'zapret-service'))
+    foreach ($svc in @('zapret', 'winws', 'winws2', 'zapret-service'))
     {
         $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
         if ($s -and $s.Status -ne 'Stopped') { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue; W ('служба ' + $svc + ' остановлена') }
     }
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue | ForEach-Object { try { Stop-Process -Id $_.Id -Force; W ('остановлен winws.exe pid ' + $_.Id) } catch { } }
+    Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue | ForEach-Object { try { Stop-Process -Id $_.Id -Force; W ('остановлен ' + $_.ProcessName + '.exe pid ' + $_.Id) } catch { } }
     Start-Sleep -Milliseconds 800
 }
 
@@ -319,7 +397,7 @@ function ServiceState($name)
 
 # ---------- сторож: вернуть как было, даже если прогон прервут ----------
 # Служба возвращается ТОЛЬКО если рабочего обхода не оставлено: живой хранитель сам разберётся,
-# а запущенный winws.exe -- это намеренно оставленный обход (иначе служба и движок дрались бы за одно).
+# а запущенный winws2.exe (или старый winws.exe) -- это намеренно оставленный обход (иначе служба и движок дрались бы за одно).
 function Arm-Watchdog($wasRunning, $seconds)
 {
     $w = Join-Path $Work 'zapret-watchdog.ps1'
@@ -339,12 +417,12 @@ if ($WorkDir)
 }
 $s = Get-Service -Name $Service -ErrorAction SilentlyContinue
 if (-not $s -or $s.Status -eq 'Running') { exit 0 }
-if (Get-Process -Name 'winws' -ErrorAction SilentlyContinue) { exit 0 }
+if (Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue) { exit 0 }
 try { Start-Service -Name $Service } catch { }
 '@
     Set-Content -Path $w -Value $body -Encoding ASCII
     $p = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $w, '-Delay', $seconds, '-Service', 'zapret', '-WasRunning', ([bool]$wasRunning).ToString(), '-WorkDir', ('"' + $Work + '"') -PassThru
-    W ('сторож поставлен: через ' + $seconds + ' с вернёт службу zapret, если рабочий обход не оставлен (ни хранителя, ни winws.exe)')
+    W ('сторож поставлен: через ' + $seconds + ' с вернёт службу zapret, если рабочий обход не оставлен (ни хранителя, ни движка winws2.exe/winws.exe)')
     return $p
 }
 function Disarm-Watchdog($proc)      # рабочий обход оставлен -- одноразовый сторож больше не нужен
@@ -597,7 +675,10 @@ if ($Check)   # ничего не трогаем: только говорим, �
     W ('youtube: ' + $(if (Test-Youtube) { 'отвечает' } else { 'НЕ отвечает' }))
     W ('шлюз discord: ' + $(if (Test-DiscordGateway) { 'отвечает' } else { 'НЕ отвечает' }))
     W ('api discord: ' + $(if (Test-DiscordApi) { 'отвечает' } else { 'НЕ отвечает' }))
-    W ('папка zapret: ' + $(if ((Find-ZapretDir)) { Find-ZapretDir } else { 'не найдена (её принесёт -EngineOnly)' }))
+    $dchk = Find-ZapretDir
+    W ('папка zapret: ' + $(if ($dchk) { $dchk } else { 'не найдена (её принесёт -EngineOnly)' }))
+    if ($dchk) { W ('движок: ' + (Get-EnginePath $dchk)) }
+    W ('процессы обхода: ' + $(if (Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue) { 'работают' } else { 'не запущены' }))
     W 'голосовой канал: проверяется отдельно (нужно выключить бота для этого замера): -VoiceOnly'
     exit 0
 }
@@ -635,7 +716,7 @@ if ($Keeper)
         if (-not $kDir) { $kDir = Fetch-Engine $false }
         if ($kDir)
         {
-            $kWinws = Join-Path $kDir 'bin\winws.exe'
+            $kWinws = Get-EnginePath $kDir
             $kStr = @(Get-Strategies $kDir)
         }
         if (-not $kStr.Count) { W 'движка или пресетов нет -- буду только следить, чинить нечем (принеси движок: -EngineOnly)' }
@@ -685,11 +766,11 @@ $dir = Find-ZapretDir
 if (-not $dir) { $dir = Fetch-Engine ([bool]$FetchEngine) }
 if (-not $dir)
 {
-    W 'ОШИБКА: не нашёл и не скачал движок zapret (нужен bin\winws.exe).'
+    W 'ОШИБКА: не нашёл и не скачал движок zapret (нужен bin\winws2.exe из zapret 2.0.0).'
     W 'Скачай набор (zapret-discord-youtube) и укажи путь: -ZapretDir "C:\путь\к\zapret"'
     exit 3
 }
-$winws = Join-Path $dir 'bin\winws.exe'
+$winws = Get-EnginePath $dir
 W ('папка zapret: ' + $dir)
 W ('служба zapret до работы: ' + $svcBefore)
 
@@ -756,7 +837,7 @@ if ($best)
     if ($cmdOk -and $voiceResult -eq 'работает') { W '   вердикт: критичное в порядке -- команды доходят и голос поднимается; ютуб как получится' }
     elseif ($cmdOk) { W '   вердикт: команды доходят, но голос не поднялся -- без канала музыка играть не сможет' }
     else { W '   вердикт: дискорд не работает -- бота в комнате нет, это надо чинить в первую очередь' }
-    $bat = '@echo off' + "`r`n" + 'cd /d "%~dp0"' + "`r`n" +
+    $bat = '@echo off' + "`r`n" + 'cd /d "' + (Split-Path $winws -Parent) + '"' + "`r`n" +
         '"' + $winws + '"' + $best.Args + "`r`n"
     [IO.File]::WriteAllText($ChosenBat, $bat, [Text.Encoding]::GetEncoding(866))
     W ('записал готовый запуск: ' + $ChosenBat)

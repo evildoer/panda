@@ -1209,12 +1209,123 @@ if (!BOT_RUN && cliCmdName)
 const dbRawStr = (_raw) => Buffer.isBuffer (_raw) ? _raw.toString ('utf8')
     : String (_raw === undefined || _raw === null ? '' : _raw);
 
+const LEGACY_DB_KEY_NAMES = ['db_key', 'db_key_prev', 'db_key_pending',
+    'db_key_comment', 'db_key_prev_comment', 'db_key_pending_comment'];
+
+// Достаёт из текста config.json ключи верхнего уровня (включая многострочные массивы и объекты).
+// Файл не трогается, если после удаления JSON не читается или значения разошлись.
+function configRemoveTopKeys (raw, keys)
+{
+    const res = { raw: raw, removed: 0, error: '' };
+    const drop = new Set (keys);
+    let obj = null;
+    try { obj = JSON.parse (raw); }
+    catch (e) { res.error = 'JSON не читается: ' + oneLine ((e && e.message) || e, 120); return res; }
+    if (!obj || typeof obj !== 'object' || Array.isArray (obj)) return res;
+    const present = keys.filter (k => Object.prototype.hasOwnProperty.call (obj, k));
+    if (!present.length) return res;
+    let i = raw.indexOf ('{');
+    if (i < 0) return res;
+    const n = raw.length;
+    const skipWs = () => { while (i < n && /\s/.test (raw[i])) i++; };
+    const skipString = () =>
+    {
+        i++;
+        while (i < n)
+        {
+            const ch = raw[i++];
+            if (ch === '\\') i++;
+            else if (ch === '"') return;
+        }
+    };
+    const skipValue = () =>
+    {
+        const ch = raw[i];
+        if (ch === '"') { skipString (); return; }
+        if (ch === '{' || ch === '[')
+        {
+            let depth = 0;
+            while (i < n)
+            {
+                const c = raw[i];
+                if (c === '"') { skipString (); continue; }
+                if (c === '{' || c === '[') { depth++; i++; continue; }
+                if (c === '}' || c === ']') { depth--; i++; if (depth === 0) return; continue; }
+                i++;
+            }
+            return;
+        }
+        while (i < n && !/[\s,}\]]/.test (raw[i])) i++;
+    };
+    const spans = [];
+    i++;
+    for (;;)
+    {
+        skipWs ();
+        while (i < n && raw[i] === ',') { i++; skipWs (); }
+        if (i >= n || raw[i] === '}') break;
+        if (raw[i] !== '"') break;
+        const keyStart = i;
+        skipString ();
+        let key = '';
+        try { key = JSON.parse (raw.slice (keyStart, i)); } catch (e) { break; }
+        skipWs ();
+        if (raw[i] !== ':') break;
+        i++;
+        skipWs ();
+        skipValue ();
+        if (!drop.has (key)) continue;
+        let start = raw.lastIndexOf ('\n', keyStart - 1) + 1;
+        if (raw.slice (start, keyStart).trim () !== '') start = keyStart;
+        let end = i;
+        while (end < n && (raw[end] === ' ' || raw[end] === '\t')) end++;
+        if (raw[end] === ',') end++;
+        while (end < n && (raw[end] === ' ' || raw[end] === '\t')) end++;
+        if (raw[end] === '\r') end++;
+        if (raw[end] === '\n') end++;
+        spans.push ({ start: start, end: end });
+    }
+    let out = raw;
+    for (let j = spans.length - 1; j >= 0; j--)
+        out = out.slice (0, spans[j].start) + out.slice (spans[j].end);
+    // если удалили последний ключ, перед закрывающей скобкой остаётся лишняя запятая
+    let close = out.length - 1;
+    while (close >= 0 && /\s/.test (out[close])) close--;
+    if (out[close] === '}')
+    {
+        let prev = close - 1;
+        while (prev >= 0 && /\s/.test (out[prev])) prev--;
+        if (out[prev] === ',') out = out.slice (0, prev) + out.slice (prev + 1);
+    }
+    out = out.replace (/\n[ \t]*\n[ \t]*\n+/g, '\n\n');
+    const expected = Object.assign ({}, obj);
+    for (const k of present) delete expected[k];
+    try
+    {
+        const got = JSON.parse (out);
+        if (JSON.stringify (got) !== JSON.stringify (expected))
+        {
+            res.error = 'после удаления ключей значения разошлись -- файл не тронут';
+            return res;
+        }
+    }
+    catch (e)
+    {
+        res.error = 'после удаления ключей JSON не читается: ' + oneLine ((e && e.message) || e, 120);
+        return res;
+    }
+    res.raw = out;
+    res.removed = present.length;
+    return res;
+}
+
 // v2.270: шифрование базы удалено. Старые зашифрованные записи (формат enc1:) один раз
 // переводятся в открытый текст при первом запуске новой версии, по прежнему db_key из config.json;
 // после этого ключи шифрования убираются из config.json, а базы сжимаются (VACUUM).
+// Обрабатываются и старые копии (backup/check), чтобы восстановление из них не вернуло enc1:.
 function dbLegacyDecryptMigrate ()
 {
-    const res = { rows: 0, dbs: 0, bad: 0, errors: [], stripped: false };
+    const res = { rows: 0, files: 0, bad: 0, errors: [], warnings: [], stripped: 0 };
     const cfg = CONFIG_RAW || {};
     const keys = [];
     const addKey = raw =>
@@ -1246,63 +1357,81 @@ function dbLegacyDecryptMigrate ()
     if (!DatabaseSync) return res;
     const fs = require ('fs');
     let hadEnc = false, needKey = false;
-    const hadKey = ['db_key', 'db_key_prev', 'db_key_pending'].some (k => Object.prototype.hasOwnProperty.call (cfg, k));
-    for (const srv of Object.keys (SERVERS || {}))
+    const hadKey = LEGACY_DB_KEY_NAMES.some (k => Object.prototype.hasOwnProperty.call (cfg, k));
+    let files = [];
+    try
     {
-        if (!/^\d{17,20}$/.test (srv)) continue;
-        const file = __dirname + '/' + srv + '.sqlite';
-        if (!fs.existsSync (file)) continue;
+        files = fs.readdirSync (__dirname)
+            .filter (f => /^\d{17,20}\.(?:sqlite|backup-[^/\\]+\.sqlite|check-[^/\\]+\.sqlite)$/.test (f))
+            .sort ();
+    }
+    catch (e) { res.errors.push ('список файлов базы: ' + oneLine ((e && e.message) || e, 120)); }
+    for (const f of files)
+    {
         let db = null;
         try
         {
-            db = new DatabaseSync (file);
+            db = new DatabaseSync (__dirname + '/' + f);
             const rows = db.prepare ('SELECT key, value FROM keyv').all ();
-            const todo = [];
-            let enc = 0;
+            const encRows = [];
             for (const r of rows)
             {
                 const raw = dbRawStr (r.value);
-                if (!raw.startsWith ('enc1:')) continue;
-                enc++;
-                const text = keys.length ? dec (raw) : null;
-                if (text === null) { res.bad++; continue; }
-                todo.push ([String (r.key), text]);
+                if (raw.startsWith ('enc1:')) encRows.push ([String (r.key), raw]);
             }
-            if (!enc) { try { db.close (); } catch (e) { } continue; }
+            if (!encRows.length) { try { db.close (); } catch (e) { } continue; }
             hadEnc = true;
-            if (!keys.length) { needKey = true; try { db.close (); } catch (e) { } continue; }
-            if (todo.length)
+            if (!keys.length) { needKey = true; res.bad += encRows.length; try { db.close (); } catch (e) { } continue; }
+            const todo = [];
+            for (const [k, raw] of encRows)
+            {
+                const text = dec (raw);
+                if (text !== null) todo.push ([k, text]);
+            }
+            if (todo.length !== encRows.length)
+            {
+                // файл не трогаю: если часть записей не открылась, старые ключи ещё нужны
+                res.bad += encRows.length - todo.length;
+                try { db.close (); } catch (e) { }
+                continue;
+            }
+            try
             {
                 db.exec ('BEGIN IMMEDIATE');
                 const upd = db.prepare ('UPDATE keyv SET value = ? WHERE key = ?');
                 for (const [k, v] of todo) upd.run (v, k);
                 db.exec ('COMMIT');
-                res.rows += todo.length;
-                res.dbs++;
             }
+            catch (e)
+            {
+                try { db.exec ('ROLLBACK'); } catch (e2) { }
+                throw e;
+            }
+            res.rows += todo.length;
+            res.files++;
             try { db.exec ('VACUUM'); }
-            catch (e) { res.errors.push (srv + ': сжатие не вышло: ' + oneLine ((e && e.message) || e, 120)); }
+            catch (e) { res.warnings.push (f + ': сжатие не вышло: ' + oneLine ((e && e.message) || e, 120)); }
             try { db.close (); } catch (e) { }
         }
         catch (e)
         {
-            res.errors.push (srv + ': ' + oneLine ((e && e.message) || e, 120));
+            res.errors.push (f + ': ' + oneLine ((e && e.message) || e, 120));
             try { if (db) db.close (); } catch (e2) { }
         }
     }
-    if (!needKey && !res.bad && (hadEnc || hadKey))
+    if (!needKey && !res.bad && !res.errors.length && (hadEnc || hadKey))
     {
         try
         {
             const file = __dirname + '/config.json';
             const src = fs.readFileSync (file, 'utf8');
-            const drop = /^\s*"(?:db_key|db_key_prev|db_key_pending|db_key_comment|db_key_prev_comment|db_key_pending_comment)"\s*:/;
-            const out = src.split (/\r?\n/).filter (l => !drop.test (l)).join ('\n');
-            if (out !== src)
+            const cut = configRemoveTopKeys (src, LEGACY_DB_KEY_NAMES);
+            if (cut.error) res.errors.push ('config.json: ' + cut.error);
+            else if (cut.removed)
             {
-                fs.writeFileSync (file + '.tmp', out, 'utf8');
+                fs.writeFileSync (file + '.tmp', cut.raw, 'utf8');
                 fs.renameSync (file + '.tmp', file);
-                res.stripped = true;
+                res.stripped = cut.removed;
             }
             try { fs.unlinkSync (__dirname + '/db_rekey.journal'); } catch (e) { }
         }
@@ -3140,9 +3269,11 @@ if (BOT_RUN)      // v2.270: одноразовая расшифровка ст�
 {
     const _mig = dbLegacyDecryptMigrate ();
     if (_mig.rows) console.log ('[' + (d()) + '] [db] снято шифрование: расшифровано ' + _mig.rows + ' ' +
-        plural (_mig.rows, 'запись', 'записи', 'записей') + ' в ' + _mig.dbs + ' ' +
-        plural (_mig.dbs, 'базе', 'базах', 'базах') + ', базы сжаты (VACUUM)');
-    if (_mig.stripped) console.log ('[' + (d()) + '] [db] ключи шифрования убраны из config.json -- база теперь хранится открытым текстом');
+        plural (_mig.rows, 'запись', 'записи', 'записей') + ' в ' + _mig.files + ' ' +
+        plural (_mig.files, 'файле', 'файлах', 'файлах') + ' базы, сжаты (VACUUM)');
+    if (_mig.stripped) console.log ('[' + (d()) + '] [db] ключи шифрования убраны из config.json (' + _mig.stripped + ' ' +
+        plural (_mig.stripped, 'пункт', 'пункта', 'пунктов') + ') -- база теперь хранится открытым текстом');
+    for (const _w of _mig.warnings) console.error ('[' + (d()) + '] [db] ' + _w);
     if (_mig.bad) console.error ('[' + (d()) + '] [db] ВНИМАНИЕ: старых зашифрованных записей не открылось: ' + _mig.bad +
         ' -- проверь db_key в config.json (записи не потеряны, но пока не читаются)');
     for (const _e of _mig.errors) console.error ('[' + (d()) + '] [db] перенос старой базы: ' + _e);
@@ -11218,6 +11349,18 @@ async function runSelfTest ()
                         JSON.parse (doneTiny.raw).ID === '42' && JSON.parse (doneTiny.raw).Z === 5);
                     const doneSame = configCommentsApply (doneTiny.raw, exTinyRaw);
                     selfCheck ('config: когда файл уже как эталон -- не трогаем', doneSame.changed === false);
+                    const rawKeys = '{\n  "TOKEN": "tok",\n  "db_key": "aaaa",\n  "db_key_comment": "старый ключ",\n  "db_key_prev": [\n    "bbbb",\n    "cccc"\n  ],\n  "MUSIC": {\n    "proxy": ""\n  },\n  "db_key_pending": "dddd"\n}\n';
+                    const cutKeys = configRemoveTopKeys (rawKeys, LEGACY_DB_KEY_NAMES);
+                    let cutObj = null;
+                    try { cutObj = JSON.parse (cutKeys.raw); } catch (e) { cutObj = null; }
+                    selfCheck ('миграция: ключи и многострочный массив ключей убираются, остальное цело',
+                        !cutKeys.error && cutKeys.removed === 4 && cutObj && cutObj.TOKEN === 'tok' &&
+                        cutObj.MUSIC && cutObj.MUSIC.proxy === '' && !('db_key' in cutObj) &&
+                        !('db_key_prev' in cutObj) && !('db_key_pending' in cutObj) &&
+                        cutKeys.raw.indexOf ('db_key') < 0);
+                    const badKeys = configRemoveTopKeys ('{ "db_key": ', LEGACY_DB_KEY_NAMES);
+                    selfCheck ('миграция: битый config.json не трогаем',
+                        !!badKeys.error && badKeys.removed === 0 && badKeys.raw === '{ "db_key": ');
                 }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
