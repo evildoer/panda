@@ -1618,12 +1618,11 @@ const HELP_TEXT =
     'Не работает, непонятно или бот выключен -- напиши ';
 
 // v2.274: owner_server -- один id, список id или строка через запятую/пробел.
-// Возвращает верные id без повторов; неверные значения собирает отдельно.
+// ids -- верные id без повторов, bad -- неверные значения (для проверки config.json).
 function ownerServerParse (raw)
 {
-    if (raw === undefined || raw === null) return { ids: [], bad: [], typeBad: false };
-    const arr = Array.isArray (raw) ? raw : (typeof raw === 'string' ? raw.split (/[\s,;]+/) : null);
-    if (!arr) return { ids: [], bad: [], typeBad: true };
+    if (raw === undefined || raw === null) return { ids: [], bad: [] };
+    const arr = Array.isArray (raw) ? raw : String (raw).split (/[\s,;]+/);
     const ids = [], bad = [];
     for (const p of arr)
     {
@@ -1632,7 +1631,7 @@ function ownerServerParse (raw)
         if (!/^\d{17,20}$/.test (id)) { if (!bad.includes (id)) bad.push (id); continue; }
         if (!ids.includes (id)) ids.push (id);
     }
-    return { ids, bad, typeBad: false };
+    return { ids, bad };
 }
 
 // Контакты в справке: владелец хостинга (OWNER) и владельцы сервера (owner_server).
@@ -1640,18 +1639,14 @@ function ownerServerParse (raw)
 function contactsText (server)
 {
     const s = SERVERS[server] || {};
-    const list = [];
     const hoster = (s.show_owner_hoster === false) ? '' : OWNER_HOSTER;
-    const shown = new Set ();
-    if (hoster) { list.push (u (hoster) + ' (хостинг бота)'); shown.add (hoster); }
-    const owners = (s.show_owner_server === false) ? [] : ownerServerParse (s.owner_server).ids;
-    for (const id of owners)
-    {
-        if (shown.has (id)) continue;
-        shown.add (id);
-        list.push (u (id) + (id === OWNER_HOSTER ? ' (хостинг бота)' : ' (владелец сервера)'));
-    }
-    return list.length ? list.join (', ') : 'администрации сервера';
+    const ids = [];
+    if (hoster) ids.push (hoster);
+    if (s.show_owner_server !== false)
+        for (const id of ownerServerParse (s.owner_server).ids)
+            if (!ids.includes (id)) ids.push (id);
+    if (!ids.length) return 'администрации сервера';
+    return ids.map (id => u (id) + (id === OWNER_HOSTER ? ' (хостинг бота)' : ' (владелец сервера)')).join (', ');
 }
 
 function helpText (server) { return HELP_TEXT + contactsText (server) + '.'; }
@@ -4038,8 +4033,6 @@ const NICK_RETRY_MIN_MS = 5000;     // и ник меняется один ра�
 const NICK_RETRY_MAX_MS = 120000;
 const $nickJobs = new Map ();       // ключ server:id -> одна отложенная смена ника
 const $nickErrAt = new Map ();      // ключ server:id|текст -> когда уже писали об ошибке (чтобы не спамить)
-const NICK_SAME_MS = 15000;         // v2.274: тот же ник, отправленный секунды назад, повторно не шлём
-const $nickWrote = new Map ();      // ключ server:id -> { nick, at } последняя удачная запись ника
 
 async function setNickLogged (member, newNick)
 {
@@ -4099,7 +4092,7 @@ function nickCancel (server, id)
     const key = String (server) + ':' + String (id);
     const job = $nickJobs.get (key);
     if (!job) return;
-    if (job.running) { job.cancelled = true; $nickJobs.delete (key); job.done (); return; }
+    job.again = false;
     clearTimeout (job.timer);
     $nickJobs.delete (key);
     job.done ();
@@ -4107,8 +4100,7 @@ function nickCancel (server, id)
 
 async function nickRunJob (job)
 {
-    if ($nickJobs.get (job.key) !== job) return;
-    if (job.running) return;
+    if ($nickJobs.get (job.key) !== job || job.running) return;
     if (job.notBefore && Date.now () < job.notBefore)
     {
         job.timer = setTimeout (() => { void nickRunJob (job); }, job.notBefore - Date.now ());
@@ -4125,26 +4117,18 @@ async function nickRunJob (job)
         {
             const guild = client.guilds.cache.get (server);
             const fresh = guild && guild.members && guild.members.cache ? guild.members.cache.get (member.id) : null;
-            if (fresh) member = job.member = fresh;
+            if (fresh) member = fresh;
         }
         catch (e) { }
         // Проверяю всё заново прямо перед сменой: пока ждали, человек мог уйти из канала,
         // потерять права или получить роль staff -- тогда ник не трогаем.
         const plan = nickPlan (server, member);
-        if (!plan || !plan.kind || job.cancelled) return;
-        // v2.274: тот же ник уже отправили в Discord секунды назад -- второй раз не дёргаем
-        // (кэш участника может ещё не знать о смене, а Discord уже её сделал).
-        const wrote = $nickWrote.get (job.key);
-        if (wrote && wrote.nick === plan.nickNew && wrote.kind === plan.kind &&
-            Date.now () - wrote.at < NICK_SAME_MS) return;
+        if (!plan || !plan.kind) return;
         try
         {
             await setNickLogged (member, plan.nickNew);
-            $nickWrote.set (job.key, { nick: plan.nickNew, kind: plan.kind, at: Date.now () });
-            if ($nickWrote.size > 500)
-                for (const [kk, w] of $nickWrote)
-                    if (Date.now () - w.at >= NICK_SAME_MS) $nickWrote.delete (kk);
-            if (!job.cancelled) nickLogDone (member, plan);
+            job.member = member;                    // при повторной проверке берём ник, который уже записали
+            nickLogDone (member, plan);
         }
         catch (e)
         {
@@ -4175,11 +4159,14 @@ async function nickRunJob (job)
     {
         job.running = false;
         if (keep) return;
-        if ($nickJobs.get (job.key) === job) $nickJobs.delete (job.key);
-        const again = job.again && !job.cancelled;
-        job.again = false;
-        job.done ();
-        if (again) modNick (server, job.member, 0).catch (console.error);
+        if ($nickJobs.get (job.key) === job)
+        {
+            $nickJobs.delete (job.key);
+            const again = job.again;
+            job.again = false;
+            job.done ();
+            if (again) modNick (server, job.member, 0).catch (console.error);
+        }
     }
 }
 
@@ -4191,8 +4178,9 @@ function modNick (server, member, waitMs = NICK_SETTLE_MS)
     let job = $nickJobs.get (key);
     if (!plan || !plan.kind)
     {
-        // нужного ника уже нет -- отменяю и отложенную смену (иначе она дёрнула бы Discord зря)
-        if (job) { clearTimeout (job.timer); $nickJobs.delete (key); job.done (); }
+        // нужного ника уже нет -- отменяю и отложенную смену (иначе она дёрнула бы Discord зря);
+        // уже отправленный запрос не отменяю -- пусть закончится сам
+        if (job && !job.running) { clearTimeout (job.timer); $nickJobs.delete (key); job.done (); }
         return Promise.resolve ();
     }
     if (!job)
@@ -4200,16 +4188,16 @@ function modNick (server, member, waitMs = NICK_SETTLE_MS)
         let done;
         const promise = new Promise (r => { done = r; });
         job = { key: key, server: server, member: member, promise: promise, done: done, timer: null, notBefore: 0,
-            running: false, again: false, cancelled: false };
+            running: false, again: false };
         $nickJobs.set (key, job);
     }
-    job.member = member;
     if (job.running)
     {
         // v2.274: смена уже идёт -- не заводим второй запрос, а один раз проверим после неё
         job.again = true;
         return job.promise;
     }
+    job.member = member;
     if (job.timer) clearTimeout (job.timer);
     const wait = Math.max (0, Number (waitMs) || 0);
     const left = job.notBefore ? Math.max (0, job.notBefore - Date.now ()) : 0;
@@ -7018,10 +7006,7 @@ function configSanityIssues ()
         if (has (s.owner_server))
         {
             const _os = ownerServerParse (s.owner_server);
-            if (_os.typeBad)
-                out.push ('сервер ' + nm + ': owner_server = ' + JSON.stringify (s.owner_server) + ': ожидается id, ' +
-                    'список id или строка через запятую -- в помощи он не показывается');
-            else if (_os.bad.length)
+            if (_os.bad.length)
                 out.push ('сервер ' + nm + ': owner_server: не похоже на id: ' + _os.bad.slice (0, 5).join (', ') +
                     (_os.bad.length > 5 ? ', ...и ещё ' + (_os.bad.length - 5) : '') +
                     ' -- такие значения пропускаю, в помощи их не будет');
@@ -10739,10 +10724,6 @@ async function runSelfTest ()
                         await new Promise (r => setTimeout (r, 50));
                         selfCheck ('ключ: вызов во время смены ника -- Discord не дёргается второй раз',
                             slowCalls === 1 && mSlow.nickname === TAG_DEFAULT + 'Медленный', slowCalls + ' / ' + mSlow.nickname);
-                        const mStaleCopy = mkNickMember ('u1', 'Медленный', ownCh);
-                        await modNick (SRV, mStaleCopy, 0);
-                        selfCheck ('ключ: устаревший ник в кэше сразу после записи -- в Discord не шлём',
-                            mStaleCopy.calls.length === 0, mStaleCopy.calls.length);
                     }
                 }
                 {
