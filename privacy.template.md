@@ -91,23 +91,6 @@ operator. The bot token and the configuration file are never published. One **lo
 sit next to it (same folder, same machine, overwritten on every start), so that an abrupt power loss cannot leave
 the bot without a readable database. It never leaves the machine and is never uploaded anywhere.
 
-### Encryption
-
-Every value written to that database is encrypted with **AES-256-GCM** (random IV per record, tag
-checked on read). The key is a setting in the bot's own configuration file (`db_key`) on the same
-machine; if the setting is empty, the bot stores values unencrypted and says so in its log. Records
-written before encryption was enabled are still read; nothing is lost when it is switched on.
-
-Nothing is ever decrypted on disk: the database file always stays encrypted, and even a local
-inspection of what is stored goes through a read-only path that never changes a single byte and never
-writes anything back in the clear.
-
-Honest scope of that protection: the key sits next to the database, so a copy of the **whole folder**
-stays readable — this protects the case where the **database file alone** ends up somewhere (a backup,
-a cloud-synced folder, a copy on another machine): its content is unreadable ciphertext rather than a
-list of role IDs and moderation counters. Nothing here protects against a person who has access to the
-running machine under the operator's own account.
-
 ## Retention
 
 | Data | Default | Configurable |
@@ -170,12 +153,6 @@ _Полная версия -- выше по-английски; здесь -- т
 позиция, кто поставил) и настройки сервера из конфига. По умолчанию роли хранятся
 **{{ROLES_RETENTION_RU}}**, счётчики наказаний -- **{{HISTORY_RETENTION_RU}}**: человек, вернувшийся
 через месяцы, всё равно получает свои роли. Владелец может поставить срок в днях в файле конфигурации.
-
-**Шифрование:** записи в базе -- AES-256-GCM, ключ в `config.json` (`db_key`); без ключа файл базы
-нечитаем. Данные на диске остаются зашифрованными всегда: даже локальный просмотр содержимого идёт
-только чтением и не меняет ни одного байта. Честно про границы: ключ лежит рядом с базой, поэтому
-копия папки целиком всё равно читается -- защищён случай, когда утекает **только файл базы** (там
-шифртекст, а не список id ролей).
 
 **Не хранится:** текст сообщений (он используется только для команд staff и пересылки объявления),
 ники, аватары, e-mail, история сообщений, записи голоса, IP-адреса, платежные данные. Никакой

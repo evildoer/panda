@@ -413,7 +413,7 @@ function earlyConfigCrash (e)
             '',
             'ЧТО ДЕЛАТЬ: проверь config.json -- почти всегда это лишняя/потерянная запятая или кавычка.',
             'Сверить можно с config.example.json (там всё то же, но с комментариями), а значения -- не трогать:',
-            'в файле лежат token и db_key, без которых бота не запустить. Живого лога тут нет -- этот сбой',
+            'в файле лежит token, без которого бота не запустить. Живого лога тут нет -- этот сбой',
             'случается раньше первой строки.',
         ].join ('\n') + '\n');
         process.stderr.write ('[crash] бот не смог прочитать config.json -- отчёт: ' + _p + '\n');
@@ -433,7 +433,6 @@ const
     GUILD_MEMBERS,
     OWNER, MUSIC,
     owner_mail_in_log_channel,
-    db_key, db_key_prev, db_key_pending,
     privacy_url,
     show_privacy_url,
     backup_minutes,
@@ -442,6 +441,7 @@ const
 }
 = CONFIG_RAW;
 const space = ' ';
+const STARTUP_QUIET = CONFIG_RAW.startup_quiet !== false;   // v2.270: тихий запуск по умолчанию -- полная сводка остаётся в файле лога
 
 // v2.236: `node . start` -- явный запуск, то же, что `node .`. Аргумент убираю, чтобы дальше
 // всё шло обычным путём (в том числе и у супервизора, который поднимает бота без лишних слов).
@@ -622,13 +622,6 @@ function logPruneMonths (keep, now)
     catch (e) {}
     return gone;
 }
-function logRedactSecrets (line)   // ключ шифрования базы в файл лога не попадает: /rekey печатает его только в консоль,
-{                                  // а в файл уходит пометка (иначе ключ лёг бы и в отчёт о сбое с хвостом лога)
-    const s = String (line);
-    if (!/[0-9a-fA-F]{64}/.test (s)) return s;
-    if (!/db_key|ключ|key/i.test (s)) return s;
-    return s.replace (/[0-9a-fA-F]{64}/g, '«ключ скрыт: смотри консоль бота»');
-}
 // v2.208 -- в консоли и логе видно, к какому серверу относится строка: у строк из событий Discord и
 // серверных таймеров после времени стоит [name] сервера из config.json (например [PANDAMIA] или [QUBE]).
 // Общие строки ([net], [gw], запуск) остаются без префикса. Контекст живёт в AsyncLocalStorage, поэтому
@@ -677,7 +670,6 @@ function eventServerId (name, args)
 function logFileWrite (line)
 {
     if ($logWarned) return;
-    line = logRedactSecrets (line);
     try
     {
         const now = new Date ();
@@ -802,6 +794,13 @@ function consoleWriter ()
     };
 }
 
+let $startupQuietOn = false, $startupQuietHidden = 0;
+function startupLineVisible (line)   // в тихом запуске в консоль идут только важные строки; в файл лога -- все
+{
+    const s = String (line);
+    if (/\[login\] вошёл в Discord/.test (s)) return true;
+    return /⚠️|ВНИМАНИЕ|ОШИБКА|СБОЙ|аварий|не смог|не удалось|не получилось|не поднял|не отвечает|не найден|не ушла|НЕ ПОЛУЧЕН|НЕ запущен|ОТКЛЮЧЕН|снято шифрование|расшифровано|\[config\] (замечания|ключей, которых нет|ШАБЛОНЫ|подсказок .* отличается)/.test (s);
+}
 if (BOT_RUN)
 {
     const _safe = consoleByteSafe ();
@@ -809,14 +808,19 @@ if (BOT_RUN)
     $conMode = _con ? 'async' : 'sync';
     $conNote = _safe.note;
     if (_con) { $conWrite = _con.write; $conDrain = _con.drain; $conHalt = _con.halt; }
-    const _mirror = (syncSink, asyncSink) => (...args) =>
+    const _mirror = (syncSink, asyncSink, isErr) => (...args) =>
     {
         const line = logWithServerTag (utilMod.format (...args));
         logFileWrite (line);
+        if (!isErr && STARTUP_QUIET && $startupQuietOn && !startupLineVisible (line))
+        {
+            $startupQuietHidden++;
+            return;
+        }
         return asyncSink ? asyncSink (line) : syncSink (line);
     };
-    console.log = _mirror (console.log.bind (console), _con ? _con.write : null);
-    console.error = _mirror (console.error.bind (console), _con ? _con.write : null);
+    console.log = _mirror (console.log.bind (console), _con ? _con.write : null, false);
+    console.error = _mirror (console.error.bind (console), _con ? _con.write : null, true);
 }
 
 const CRASH_TAIL_LINES = 40;
@@ -1015,11 +1019,8 @@ process.on ('exit', code =>
 });
 
 const crypto = require ('crypto');
-const DB_ENC_PREFIX = 'enc1:';
-const DB_ENC_SALT = 'pandamia-db-v1';
-const DB_ENC_HEX = /^[0-9a-fA-F]{64}$/;
 
-const CONSOLE_CMDS = ['help', 'config', 'keygen', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'unkey', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'nickcheck', 'obhod', 'stop', 'start', 'restart'];
+const CONSOLE_CMDS = ['help', 'config', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'nickcheck', 'obhod', 'stop', 'start', 'restart'];
 const CONSOLE_HELP =
 [
     ['node .',                    'запустить бота и смотреть живой лог (Ctrl+C -- выйти); бот уже играет -- возьму его под присмотр, второго не поднимаю'],
@@ -1027,11 +1028,10 @@ const CONSOLE_HELP =
     ['node . restart',            'перезапустить бота (очередь и позиция сохраняются): под присмотром няньки она перезапустит его в своём окне (живой лог остаётся), без няньки -- остановит и запустит заново здесь'],
     ['node . stop',               'остановить работающего бота, сохранив очередь и позицию (то же, что Ctrl+C в окне бота, но из любой консоли)'],
     ['node . help',               'этот список'],
-    ['node . keygen',             'напечатать новый ключ шифрования базы (для строки db_key)'],
     ['node . dump [id]',          'посмотреть базу глазами (только чтение, бот не запускается)'],
     ['node . net',                'разбор сети: сколько знаем имён и адресов, кто отвечает, что подписано, что давно'],
     ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца и ключ'],
-    ['node . config',             'чем бот РЕАЛЬНО работает: все ключи, их значения и откуда взяты (бот не запускается)'],
+    ['node . config',             'чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона (значения не меняются; бот не запускается)'],
     ['node . files',              'что за каждый файл в папке и что можно удалять'],
     ['node . cache [--clear]',    'кэш музыки: что скачано, сколько занимает, чего ещё не хватает в запасе по очереди, что удалять (--clear -- стереть всё)'],
     ['node . cookies [--save [бр]]', 'cookie для YouTube: что задано и принял ли их YouTube (--save -- собрать файл из браузера: firefox, helium, chrome, edge...)'],
@@ -1045,7 +1045,7 @@ const CONSOLE_HELP =
     ['node . compact',            'сжать базу: вернуть файлу свободные страницы (копия и проверка целостности до и после -- обязательны)'],
     ['node . clearstatus <id>',   'разово снять свою строку из статуса голосового канала'],
     ['node . voice [id канала]',  'проверить вход в голосовой канал по-настоящему (музыка играет именно там)'],
-    ['node . nickcheck',          'пробный прогон проверки ключей в никах: показать, кому ключ снял бы и кому поставил бы; ничего не меняет и живого бота не трогает'],
+    ['node . nickcheck [id]',     'пробный прогон проверки ключей в никах (все серверы или один по id): показать, кому ключ снял бы и кому поставил бы; ничего не меняет и живого бота не трогает'],
     ['node . obhod',              'обход блокировки: что сейчас, что можно сделать (--engine --pick --start --stop; нужны права -- один запрос)'],
     ['node . fixauthors <id> [имя] [--dry]', 'проставить автора трекам в очереди, где его нет'],
 ];
@@ -1161,13 +1161,6 @@ if (BOT_RUN && !$cliHold)
     }
 }
 
-if (process.argv.slice (2).some (_a => /^keygen$/i.test (_a)))
-{
-    console.log ('новый db_key (вставь его в config.json в строку "db_key"):');
-    console.log (crypto.randomBytes (32).toString ('hex'));
-    process.exit (0);
-}
-
 let $cliOwnScreen = () => { };
 if (!BOT_RUN)
 {
@@ -1213,92 +1206,128 @@ if (!BOT_RUN && cliCmdName)
     if (_watch.unref) _watch.unref ();
 }
 
-function dbKeyMake (_raw)
-{
-    const _s = String (_raw === undefined || _raw === null ? '' : _raw).trim ();
-    if (!_s) return null;
-    if (DB_ENC_HEX.test (_s)) return Buffer.from (_s, 'hex');
-    return crypto.scryptSync (_s, DB_ENC_SALT, 32);
-}
-const _key0 = dbKeyMake (db_key);
-const _keyPend0 = dbKeyMake (db_key_pending);       // ключ из перешифровки, которую не довели до конца: лежит в config.json запасным
-let $dbKeyPending = _keyPend0;
-const DB_KEYS = _key0
-    ? [_key0, ...(_keyPend0 ? [_keyPend0] : []), ...(Array.isArray (db_key_prev) ? db_key_prev : []).map (dbKeyMake).filter (Boolean)]
-    : (_keyPend0 ? [_keyPend0] : []);
-let _dbEncWarn = 0;
 const dbRawStr = (_raw) => Buffer.isBuffer (_raw) ? _raw.toString ('utf8')
     : String (_raw === undefined || _raw === null ? '' : _raw);
 
-function dbEncKey (_key, _text)
+// v2.270: шифрование базы удалено. Старые зашифрованные записи (формат enc1:) один раз
+// переводятся в открытый текст при первом запуске новой версии, по прежнему db_key из config.json;
+// после этого ключи шифрования убираются из config.json, а базы сжимаются (VACUUM).
+function dbLegacyDecryptMigrate ()
 {
-    const _iv = crypto.randomBytes (12);
-    const _c = crypto.createCipheriv ('aes-256-gcm', _key, _iv);
-    const _body = Buffer.concat ([_c.update (_text, 'utf8'), _c.final ()]);
-    return DB_ENC_PREFIX + Buffer.concat ([_iv, _c.getAuthTag (), _body]).toString ('base64');
-}
-function dbDecKey (_key, _text)
-{
-    try
+    const res = { rows: 0, dbs: 0, bad: 0, errors: [], stripped: false };
+    const cfg = CONFIG_RAW || {};
+    const keys = [];
+    const addKey = raw =>
     {
-        const _all = Buffer.from (String (_text).slice (DB_ENC_PREFIX.length), 'base64');
-        const _d = crypto.createDecipheriv ('aes-256-gcm', _key, _all.subarray (0, 12));
-        _d.setAuthTag (_all.subarray (12, 28));
-        return Buffer.concat ([_d.update (_all.subarray (28)), _d.final ()]).toString ('utf8');
-    }
-    catch (e) { return null; }
-}
-function dbEnc (_text) { return dbEncKey (DB_KEYS[0], _text); }
-function dbDec (_text)
-{
-    for (const _k of DB_KEYS)
+        const s = String (raw === undefined || raw === null ? '' : raw).trim ();
+        if (!s) return;
+        keys.push (/^[0-9a-fA-F]{64}$/.test (s) ? Buffer.from (s, 'hex') : crypto.scryptSync (s, 'pandamia-db-v1', 32));
+    };
+    addKey (cfg.db_key);
+    addKey (cfg.db_key_pending);
+    if (Array.isArray (cfg.db_key_prev)) for (const k of cfg.db_key_prev) addKey (k);
+    const dec = text =>
     {
-        const _t = dbDecKey (_k, _text);
-        if (_t !== null) return _t;
+        for (const key of keys)
+        {
+            try
+            {
+                const all = Buffer.from (String (text).slice (5), 'base64');
+                const d = crypto.createDecipheriv ('aes-256-gcm', key, all.subarray (0, 12));
+                d.setAuthTag (all.subarray (12, 28));
+                return Buffer.concat ([d.update (all.subarray (28)), d.final ()]).toString ('utf8');
+            }
+            catch (e) { }
+        }
+        return null;
+    };
+    let DatabaseSync = null;
+    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { }
+    if (!DatabaseSync) return res;
+    const fs = require ('fs');
+    let hadEnc = false, needKey = false;
+    const hadKey = ['db_key', 'db_key_prev', 'db_key_pending'].some (k => Object.prototype.hasOwnProperty.call (cfg, k));
+    for (const srv of Object.keys (SERVERS || {}))
+    {
+        if (!/^\d{17,20}$/.test (srv)) continue;
+        const file = __dirname + '/' + srv + '.sqlite';
+        if (!fs.existsSync (file)) continue;
+        let db = null;
+        try
+        {
+            db = new DatabaseSync (file);
+            const rows = db.prepare ('SELECT key, value FROM keyv').all ();
+            const todo = [];
+            let enc = 0;
+            for (const r of rows)
+            {
+                const raw = dbRawStr (r.value);
+                if (!raw.startsWith ('enc1:')) continue;
+                enc++;
+                const text = keys.length ? dec (raw) : null;
+                if (text === null) { res.bad++; continue; }
+                todo.push ([String (r.key), text]);
+            }
+            if (!enc) { try { db.close (); } catch (e) { } continue; }
+            hadEnc = true;
+            if (!keys.length) { needKey = true; try { db.close (); } catch (e) { } continue; }
+            if (todo.length)
+            {
+                db.exec ('BEGIN IMMEDIATE');
+                const upd = db.prepare ('UPDATE keyv SET value = ? WHERE key = ?');
+                for (const [k, v] of todo) upd.run (v, k);
+                db.exec ('COMMIT');
+                res.rows += todo.length;
+                res.dbs++;
+            }
+            try { db.exec ('VACUUM'); }
+            catch (e) { res.errors.push (srv + ': сжатие не вышло: ' + oneLine ((e && e.message) || e, 120)); }
+            try { db.close (); } catch (e) { }
+        }
+        catch (e)
+        {
+            res.errors.push (srv + ': ' + oneLine ((e && e.message) || e, 120));
+            try { if (db) db.close (); } catch (e2) { }
+        }
     }
-    return null;
+    if (!needKey && !res.bad && (hadEnc || hadKey))
+    {
+        try
+        {
+            const file = __dirname + '/config.json';
+            const src = fs.readFileSync (file, 'utf8');
+            const drop = /^\s*"(?:db_key|db_key_prev|db_key_pending|db_key_comment|db_key_prev_comment|db_key_pending_comment)"\s*:/;
+            const out = src.split (/\r?\n/).filter (l => !drop.test (l)).join ('\n');
+            if (out !== src)
+            {
+                fs.writeFileSync (file + '.tmp', out, 'utf8');
+                fs.renameSync (file + '.tmp', file);
+                res.stripped = true;
+            }
+            try { fs.unlinkSync (__dirname + '/db_rekey.journal'); } catch (e) { }
+        }
+        catch (e) { res.errors.push ('config.json: ' + oneLine ((e && e.message) || e, 120)); }
+    }
+    return res;
 }
+
 function dbPeekValue (_rows, _name)   // одна запись из чужой базы: только чтение (консольный разбор)
 {
     const _r = (_rows || []).find (x => String (x.key) === String (_name));
     if (!_r) return null;
-    let _raw = dbRawStr (_r.value);
-    if (_raw.startsWith (DB_ENC_PREFIX))
-    {
-        const _t = DB_KEYS.length ? dbDec (_raw) : null;
-        if (_t === null) return null;
-        _raw = _t;
-    }
+    const _raw = dbRawStr (_r.value);
     let _val = null;
     try { _val = JSON.parse (_raw); } catch (e) { return null; }
     return (_val && typeof _val === 'object' && 'value' in _val) ? _val.value : _val;   // в базе значение лежит в обёртке
 }
 function dbSerialize (_value)
 {
-    const _json = JSON.stringify (_value);
-    return DB_KEYS.length ? dbEnc (_json) : _json;
+    return JSON.stringify (_value);
 }
 function dbDeserialize (_raw)
 {
     const _s = dbRawStr (_raw);
     const empty = { value: undefined, expires: undefined };
-    if (_s.startsWith (DB_ENC_PREFIX))
-    {
-        if (!DB_KEYS.length)
-        {
-            if (_dbEncWarn++ < 3) console.log ('[' + new Date ().toLocaleString () +
-                '] [db] запись зашифрована, а db_key в config.json пуст -- пропускаю её');
-            return empty;
-        }
-        const _t = dbDec (_s);
-        if (_t === null)
-        {
-            if (_dbEncWarn++ < 3) console.log ('[' + new Date ().toLocaleString () +
-                '] [db] запись не расшифровалась (db_key изменился?) -- пропускаю её');
-            return empty;
-        }
-        try { return JSON.parse (_t); } catch (e) { return empty; }
-    }
     try { return JSON.parse (_s); }
     catch (e) { return empty; }
 }
@@ -1432,9 +1461,6 @@ function dbDumpCli ()
     const _fs = require ('fs');
     const _only = (process.argv.slice (2).filter (_a => !/^dump$/i.test (_a)).find (_a => /^\d{17,20}$/.test (_a)) || '');
     console.log ('[dump] режим: только чтение, базы не меняются, бот не запускается');
-    console.log ('[dump] ключи шифрования из config.json: ' + (DB_KEYS.length
-        ? 'есть (' + DB_KEYS.length + ': db_key' + (DB_KEYS.length > 1 ? ' + db_key_prev' : '') + ')'
-        : 'НЕТ -- зашифрованные записи показать не смогу'));
     if (_only) console.log ('[dump] фильтр по id участника: ' + _only);
     const _servers = Object.keys (SERVERS).filter (_k => /^\d{17,20}$/.test (_k));
     if (!_servers.length)
@@ -1474,22 +1500,10 @@ function dbDumpCli ()
             const _ns = _cut > 0 ? _full.slice (0, _cut) : '(без неймспейса)';
             const _k = _cut > 0 ? _full.slice (_cut + 1) : _full;
             let _json = null, _line = '';
-            if (_raw.startsWith (DB_ENC_PREFIX))
+            if (_raw.startsWith ('enc1:'))
             {
                 _enc++;
-                const _t = DB_KEYS.length ? dbDec (_raw) : null;
-                if (_t === null)
-                {
-                    _bad++;
-                    _line = '[' + _ns + '] ' + _k + ' -- зашифровано, ' + (DB_KEYS.length
-                        ? 'но ни одним ключом из config.json не открывается'
-                        : 'а db_key пуст -- показать нечего (данные целы, нужен прежний ключ)');
-                }
-                else
-                {
-                    try { _json = JSON.parse (_t); }
-                    catch (e) { _line = '[' + _ns + '] ' + _k + ' -- расшифровалось, но это не JSON'; }
-                }
+                _line = '[' + _ns + '] ' + _k + ' -- старая зашифрованная запись: перезапусти бота, он один раз расшифрует базу';
             }
             else
             {
@@ -1504,8 +1518,9 @@ function dbDumpCli ()
             _byNs.get (_ns).push (_line);
             _shown++;
         }
-        console.log ('[dump] записей ' + _rows.length + ': открытых ' + _plain + ', зашифрованных ' + _enc +
-            ', нечитаемых ' + _bad + (_only ? ' | по фильтру: ' + _shown + ' из ' + _rows.length : ''));
+        console.log ('[dump] записей ' + _rows.length + ': открытых ' + _plain +
+            (_enc ? ', старых зашифрованных ' + _enc : '') +
+            (_bad ? ', нечитаемых ' + _bad : '') + (_only ? ' | по фильтру: ' + _shown + ' из ' + _rows.length : ''));
         const _order = ['memberRoles', 'banHistory', 'personalRooms', 'lobbies', 'membersBanTimeout', 'musicState', 'channelsBusy'];
         const _nsKeys = [..._byNs.keys ()].sort ((a, b) =>
         {
@@ -1736,7 +1751,7 @@ function filesCli ()
         if (_name === 'index.js') return ['сам бот -- весь код: сообщения, музыка, модерация, база', 'НЕТ'];
         if (_name === 'README.md') return ['инструкция: запуск, команды, хранение данных', 'НЕТ'];
         if (_name === 'PRIVACY.md') return ['политика конфиденциальности: что и зачем бот хранит (собрана командой `node . privacy`; ЛИЧНАЯ для этого бота -- в репозиторий не попадает)', 'НЕТ -- её читают люди по ссылке из privacy_url, а собрать заново -- `node . privacy`'];
-        if (_name === 'config.json') return ['ТВОИ настройки: токен, ключ базы (db_key), каналы, роли (в git не попадает)', 'НЕТ -- потеряешь db_key, и зашифрованные записи не прочитаются'];
+        if (_name === 'config.json') return ['ТВОИ настройки: токен, каналы, роли (в git не попадает)', 'НЕТ -- без него бот не запустится'];
         if (_name === 'config.example.json') return ['образец конфига с комментариями (для тех, кто ставит бота с нуля)', 'МОЖНО -- вернётся из репозитория'];
         if (_name === 'config.minimal.json') return ['самый короткий конфиг: только обязательные поля (token и id сервера)', 'МОЖНО -- вернётся из репозитория'];
         if (_name === 'privacy.template.md') return ['шаблон политики: из него команда `node . privacy` собирает PRIVACY.md', 'НЕТ -- без него политику не пересобрать'];
@@ -1744,10 +1759,9 @@ function filesCli ()
         if (/^node\.(cmd|exe|bat)$/i.test (_name)) return ['«шим»/портативный Node: благодаря ему привычное `node .` запускает бота', 'НЕТ -- сломается запуск'];
         if (/^console\.bat$/i.test (_name)) return ['личная мелочь владельца (в git не попадает)', 'можно, если не нужна'];
         if (_name === '.gitignore' || _name === '.gitattributes') return ['что не попадает в git (токены, базы, точки)', 'НЕТ'];
-        if (/^\d{17,20}\.sqlite$/i.test (_name)) return ['ВСЕ ДАННЫЕ БОТА: роли для возврата, история наказаний, таймауты, очередь музыки (зашифрованы)', 'НЕТ'];
+        if (/^\d{17,20}\.sqlite$/i.test (_name)) return ['ВСЕ ДАННЫЕ БОТА: роли для возврата, история наказаний, таймауты, очередь музыки', 'НЕТ'];
         if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами по backup_keep)'];
         if (/\.broken\.sqlite$/i.test (_name)) return ['побитая база, отложенная командой restore', 'можно, когда убедишься, что не нужна'];
-        if (/\.unkey\.sqlite$/i.test (_name)) return ['копия базы ОТКРЫТЫМ ТЕКСТОМ (красная кнопка `node . unkey`)', 'ДА, и прямо сейчас'];
         if (/\.check-.*\.sqlite$/i.test (_name)) return ['контрольная точка базы (`node . checkpoint`); бот их не удаляет', 'можно, когда сам решишь'];
         if (/\.sqlite-(journal|wal|shm)$/i.test (_name)) return ['хвост незакрытой транзакции SQLite', 'можно, когда бот выключен'];
         if (_name === 'tools') return ['инструменты рядом с ботом: обход блокировки (`obhod.cmd` и `zapret-pick.ps1`) и его журнал в `zapret-work`',
@@ -1810,7 +1824,6 @@ function filesCli ()
     console.log ('');
     console.log ('[files] консольные команды (набираются В ЭТОЙ ПАПКЕ; в справке бота их нет -- это сервис):');
     console.log ('  node .                        -- запустить бота (это окно = живой лог)');
-    console.log ('  node . keygen                 -- напечатать НОВЫЙ ключ шифрования (вставить в config.json -> db_key)');
     console.log ('  node . dump                   -- что лежит в базе, по серверам (только чтение)');
     console.log ('  node . dump 123456789012345678 -- то же, но по одному человеку (фильтр по id)');
     console.log ('  node . backup                 -- сделать копию базы с датой в имени прямо сейчас');
@@ -1823,7 +1836,7 @@ function filesCli ()
     console.log ('  node . clearstatus 123456789012345678 -- снять свою строку из шапки канала (id канала)');
     console.log ('  node . privacy                -- пересобрать PRIVACY.md из шаблона (имена спросит у Discord)');
     console.log ('  node . privacy --offline      -- то же, но без обращения к сети');
-    console.log ('  node . config                 -- чем бот РЕАЛЬНО работает: все ключи, значения и откуда взяты');
+    console.log ('  node . config                 -- чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона');
     console.log ('  node . files                  -- этот отчёт');
     console.log ('  node . cache                  -- кэш музыки: что скачано, сколько занимает и чего ещё не хватает в запасе');
     console.log ('  node . cache --clear          -- стереть кэш целиком (бот скачает заново)');
@@ -1994,117 +2007,6 @@ if (process.argv.slice (2).some (_a => /^privacy$/i.test (_a)))
     let _code = 1;
     try { _code = privacyCli (process.argv.includes ('--check'), process.argv.includes ('--offline')); }
     catch (e) { console.log ('[privacy] ошибка: ' + ((e && e.message) || e)); }
-    $cliDone (_code);
-}
-
-function dbUnkeyCli (_arg)
-{
-    $cliOwnScreen ();
-    let DatabaseSync = null;
-    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) {  }
-    if (!DatabaseSync)
-    {
-        console.log ('[unkey] нужен Node 23+ (встроенный node:sqlite): запускай через node.cmd или портативный Node из папки бота');
-        return 1;
-    }
-    const _fs = require ('fs'), _path = require ('path');
-    const _a = String (_arg === undefined || _arg === null ? '' : _arg).trim ();
-    let _src = '';
-    if (/^\d{17,20}$/.test (_a)) _src = __dirname + '/' + _a + '.sqlite';
-    else if (_a) _src = _path.isAbsolute (_a) ? _a : (__dirname + '/' + _a);
-    if (!_src)
-    {
-        console.log ('[unkey] укажи id сервера или путь к файлу базы, например: node . unkey 123456789012345678');
-        return 2;
-    }
-    if (!_fs.existsSync (_src))
-    {
-        console.log ('[unkey] файла нет: ' + _src);
-        return 2;
-    }
-    const _dst = _src.replace (/\.sqlite$/i, '') + '.unkey.sqlite';
-    if (!DB_KEYS.length)
-    {
-        console.log ('[unkey] в config.json нет db_key -- расшифровывать нечего (записи и так открыты либо недоступны)');
-        return 1;
-    }
-    let _rows = [], _db = null;
-    try
-    {
-        _db = new DatabaseSync (_src, {readOnly: true});
-        _rows = _db.prepare ('SELECT key, value FROM keyv').all ();
-    }
-    catch (e)
-    {
-        console.log ('[unkey] не смог прочитать базу: ' + String ((e && e.message) || e));
-        return 1;
-    }
-    try { if (_db) _db.close (); } catch (e) {  }
-    const _fix = [], _badKeys = [];
-    let _plain = 0;
-    for (const _r of _rows)
-    {
-        const _raw = dbRawStr (_r.value);
-        if (!_raw.startsWith (DB_ENC_PREFIX)) { _plain++; continue; }
-        const _t = dbDec (_raw);
-        if (_t === null) { _badKeys.push (String (_r.key)); continue; }
-        _fix.push ([String (_r.key), _t]);
-    }
-    console.log ('[unkey] база: ' + _src);
-    console.log ('[unkey] записей ' + _rows.length + ': зашифрованных ' + _fix.length + ', и так открытых ' + _plain +
-        (_badKeys.length ? ', НЕ открылись (' + _badKeys.length + ')' : ''));
-    let _out = null, _wrote = 0;
-    try
-    {
-        try { if (_fs.existsSync (_dst)) _fs.unlinkSync (_dst); } catch (e) {  }
-        const _ro = new DatabaseSync (_src, {readOnly: true});
-        try
-        {
-            _ro.exec ("VACUUM INTO '" + String (_dst).replace (/'/g, "''") + "'");
-        }
-        catch (e2)
-        {
-            try { _ro.close (); } catch (e3) {  }
-            _fs.copyFileSync (_src, _dst);
-        }
-        try { _ro.close (); } catch (e2) {  }
-        _out = new DatabaseSync (_dst);
-        const _upd = _out.prepare ('UPDATE keyv SET value = ? WHERE key = ?');
-        for (const [_k, _v] of _fix) { _upd.run (_v, _k); _wrote++; }
-    }
-    catch (e)
-    {
-        console.log ('[unkey] не удалось записать копию: ' + String ((e && e.message) || e));
-        try { if (_out) _out.close (); } catch (e2) {  }
-        return 1;
-    }
-    try { if (_out) _out.close (); } catch (e) {  }
-    let _left = 0;
-    let _chk = null;
-    try
-    {
-        _chk = new DatabaseSync (_dst, {readOnly: true});
-        for (const _r of _chk.prepare ('SELECT value FROM keyv').all ())
-            if (dbRawStr (_r.value).startsWith (DB_ENC_PREFIX)) _left++;
-    }
-    catch (e) {  }
-    try { if (_chk) _chk.close (); } catch (e) {  }
-    console.log ('[unkey] копия записана: ' + _dst + ' (расшифровано ' + _wrote + ')');
-    console.log ('[unkey] проверка чтением: ' + (_left
-        ? 'остались зашифрованные (' + _left + ') -- их не открыл ни один ключ из config.json'
-        : 'открытого текста -- всё, что можно было, расшифровано'));
-    if (_badKeys.length)
-        console.log ('[unkey] не открылись ключи: ' + _badKeys.slice (0, 10).join (', ') +
-            (_badKeys.length > 10 ? ' и ещё ' + (_badKeys.length - 10) : ''));
-    console.log ('[unkey] [!] ФАЙЛ ОТКРЫТЫМ ТЕКСТОМ. Посмотрел -- УДАЛИ его: ' + _dst);
-    return 0;
-}
-
-if (process.argv.slice (2).some (_a => /^unkey$/i.test (_a)))
-{
-    let _code = 1;
-    try { _code = dbUnkeyCli (dbArgAfter ('unkey')); }
-    catch (e) { console.log ('[unkey] ошибка: ' + ((e && e.message) || e)); }
     $cliDone (_code);
 }
 
@@ -3204,25 +3106,47 @@ function startupSummaryBanner (phase)
 {
     const bar = '='.repeat (72);
     const stamp = '[' + (d()) + '] ';
-    console.log (stamp + bar);
-    if (phase === 'start')
+    const body = () =>
     {
-        console.log (stamp + '[bot] ЗАПУСК БОТА -- НАЧАЛО СЛУЖЕБНОЙ СВОДКИ: база, музыка, сеть, права, конфиг');
-        console.log (stamp + '[bot] конец этой сводки -- строка «СВОДКА ЗАПУСКА ЗАКОНЧЕНА» ниже в логе');
-    }
-    else
-    {
-        const sec = Math.max (0, Math.round (process.uptime ()));
-        console.log (stamp + '[bot] СВОДКА ЗАПУСКА ЗАКОНЧЕНА' + (sec ? ' (за ' + sec + ' с)' : '') +
-            ' -- дальше в логе только живые события');
-    }
-    console.log (stamp + bar);
+        if (phase === 'start')
+        {
+            console.log (stamp + bar);
+            console.log (stamp + '[bot] ЗАПУСК БОТА -- НАЧАЛО СЛУЖЕБНОЙ СВОДКИ: база, музыка, сеть, права, конфиг');
+            console.log (stamp + '[bot] конец этой сводки -- строка «СВОДКА ЗАПУСКА ЗАКОНЧЕНА» ниже в логе');
+            console.log (stamp + bar);
+            if (STARTUP_QUIET) $startupQuietOn = true;
+        }
+        else
+        {
+            const sec = Math.max (0, Math.round (process.uptime ()));
+            const hidden = $startupQuietHidden;
+            $startupQuietOn = false;
+            $startupQuietHidden = 0;
+            console.log (stamp + bar);
+            console.log (stamp + '[bot] СВОДКА ЗАПУСКА ЗАКОНЧЕНА' + (sec ? ' (за ' + sec + ' с)' : '') +
+                ' -- дальше в логе только живые события' +
+                (STARTUP_QUIET ? (hidden ? ' (тихий запуск: в консоли скрыто ' + hidden + ' служебных строк, полностью -- в файле лога; startup_quiet: false -- показать всё)' : ' (тихий запуск: служебных строк не было)') : ''));
+            console.log (stamp + bar);
+        }
+    };
+    if ($srvLogCtx && typeof $srvLogCtx.exit === 'function') $srvLogCtx.exit (body); else body ();
 }
 
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
 if (BOT_RUN) startupSummaryBanner ('start');
 if (!CLI_SELFTEST) dbStartupGuard ();
+if (BOT_RUN)      // v2.270: одноразовая расшифровка старых записей и сжатие баз (шифрование удалено)
+{
+    const _mig = dbLegacyDecryptMigrate ();
+    if (_mig.rows) console.log ('[' + (d()) + '] [db] снято шифрование: расшифровано ' + _mig.rows + ' ' +
+        plural (_mig.rows, 'запись', 'записи', 'записей') + ' в ' + _mig.dbs + ' ' +
+        plural (_mig.dbs, 'базе', 'базах', 'базах') + ', базы сжаты (VACUUM)');
+    if (_mig.stripped) console.log ('[' + (d()) + '] [db] ключи шифрования убраны из config.json -- база теперь хранится открытым текстом');
+    if (_mig.bad) console.error ('[' + (d()) + '] [db] ВНИМАНИЕ: старых зашифрованных записей не открылось: ' + _mig.bad +
+        ' -- проверь db_key в config.json (записи не потеряны, но пока не читаются)');
+    for (const _e of _mig.errors) console.error ('[' + (d()) + '] [db] перенос старой базы: ' + _e);
+}
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
     {
@@ -3398,234 +3322,10 @@ if (process.argv.slice (2).some (_a => /^fixauthors$/i.test (_a)))
         .catch (e => { console.log ('[fixauthors] ошибка: ' + oneLine ((e && e.message) || e)); $cliDone (1); });
 }
 
-console.log ('[' + new Date ().toLocaleString () + '] [db] шифрование записей: ' +
-    (DB_KEYS.length ? 'ВКЛЮЧЕНО (db_key), AES-256-GCM -- не потеряй config.json: без ключа записи не прочитаются'
-                    : 'выключено (нет db_key в config.json)'));
-if (_keyPend0) console.log ('[' + new Date ().toLocaleString () + '] [db] вижу db_key_pending: перешифровка /rekey не была доведена до конца -- записи читаются, доведу её сама после запуска');
 if (SUPERVISED) console.log ('[' + new Date ().toLocaleString () + '] [bot] запущен супервизором: если упаду, он поднимет меня заново (очередь и позиция сохраняются)');
-
-function dbWarnLocked ()
-{
-    if (DB_KEYS.length) return;
-    let DatabaseSync = null;
-    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { return; }
-    const _fs = require ('fs');
-    for (const _srv of dbServerListOn ())
-    {
-        const _file = dbFileOf (_srv);
-        if (!_fs.existsSync (_file)) continue;
-        let _db = null, _rows = [];
-        try
-        {
-            _db = new DatabaseSync (_file, {readOnly: true});
-            _rows = _db.prepare ('SELECT value FROM keyv').all ();
-        }
-        catch (e) { _rows = []; }
-        try { if (_db) _db.close (); } catch (e) {  }
-        let _n = 0;
-        for (const _r of _rows)
-            if (dbRawStr (_r.value).startsWith (DB_ENC_PREFIX)) _n++;
-        if (_n)
-            console.log ('[' + new Date ().toLocaleString () + '] [db] ВНИМАНИЕ: db_key в config.json ПУСТ, а в базе ' +
-                _srv + ' ' + _n + ' ' + plural (_n, 'зашифрованная запись', 'зашифрованные записи', 'зашифрованных записей') +
-                ' -- они НЕ ЧИТАЮТСЯ (роли для возврата, таймауты, история, очередь музыки).\n' +
-                '     Впиши прежний db_key (или db_key_prev) в config.json и перезапусти бота -- записи целы, они просто ждут ключ.');
-    }
-}
-dbWarnLocked ();
-
-async function dbEncryptLegacy (_server)
-{
-    if (!DB_KEYS.length) return { n: 0, bad: 0 };
-    let n = 0, bad = 0;
-    for (const _ns of Object.keys ($db[_server] || {}))
-    {
-        const _store = $db[_server][_ns] && $db[_server][_ns].store;
-        if (!_store || typeof _store.iterator !== 'function') continue;
-        const _legacy = [];
-        try
-        {
-            for await (const [_key, _raw] of _store.iterator (_ns))
-            {
-                const _s = dbRawStr (_raw);
-                if (_s && !_s.startsWith (DB_ENC_PREFIX)) _legacy.push ([_key, _s]);
-            }
-            for (const [_key, _s] of _legacy) { await _store.set (_key, dbEnc (_s)); n++; }
-        }
-        catch (e)
-        {
-            bad++;
-            console.log ('[' + new Date ().toLocaleString () + '] [db] ' + _ns +
-                ': старые записи не удалось зашифровать -- ' + String ((e && e.message) || e));
-        }
-    }
-    return { n: n, bad: bad };
-}
-(async () =>
-{
-    if (!DB_KEYS.length) return;
-    let _n = 0;
-    for (const _s in $db)
-    {
-        const _r = await dbEncryptLegacy (_s);
-        _n += _r.n;
-    }
-    if (_n) console.log ('[' + new Date ().toLocaleString () + '] [db] перевёл на шифрование ' + _n +
-        ' записей от прошлых версий -- открытого текста в базе больше нет');
-}) ();
 
 const fsMod = require ('fs');
 const CONFIG_PATH = __dirname + '/config.json';
-
-async function dbRekey (_newKey)
-{
-    const res = { enc: 0, plain: 0, bad: 0, ns: 0, abort: false, why: '' };
-    for (const _srv in $db)
-    {
-        for (const _ns of Object.keys ($db[_srv] || {}))
-        {
-            const _store = $db[_srv][_ns] && $db[_srv][_ns].store;
-            if (!_store || typeof _store.iterator !== 'function') continue;
-            const _rows = [];
-            try
-            {
-                for await (const [_key, _raw] of _store.iterator (_ns))
-                {
-                    const _s = dbRawStr (_raw);
-                    if (!_s) continue;
-                    if (_s.startsWith (DB_ENC_PREFIX))
-                    {
-                        const _t = dbDec (_s);
-                        if (_t === null) { res.bad++; continue; }
-                        _rows.push ([_key, _t, true]);
-                    }
-                    else _rows.push ([_key, _s, false]);
-                }
-                for (const [_key, _t, _wasEnc] of _rows)
-                {
-                    await _store.set (_key, dbEncKey (_newKey, _t));
-                    const _back = dbRawStr (await _store.get (_key));
-                    if (dbDecKey (_newKey, _back) !== _t) throw new Error ('проверка не сошлась: ' + _key);
-                    if (_wasEnc) res.enc++; else res.plain++;
-                }
-                res.ns++;
-            }
-            catch (e)
-            {
-                res.abort = true;
-                res.why = _ns + ': ' + String ((e && e.message) || e);
-                break;
-            }
-        }
-        if (res.abort) break;
-    }
-    return res;
-}
-
-const DB_REKEY_JOURNAL = __dirname + '/db_rekey.journal';   // журнал перешифровки: существует, пока она не доведена до конца
-function rekeyJournalWrite (info)
-{
-    try { fsMod.writeFileSync (DB_REKEY_JOURNAL, JSON.stringify (info), 'utf8'); return true; }
-    catch (e)
-    {
-        console.log ('[' + new Date ().toLocaleString () + '] [db] журнал перешифровки не записался: ' + String ((e && e.message) || e));
-        return false;
-    }
-}
-function rekeyJournalRead ()
-{
-    try { return JSON.parse (fsMod.readFileSync (DB_REKEY_JOURNAL, 'utf8')); }
-    catch (e) { return null; }
-}
-function rekeyJournalClear ()
-{
-    try { fsMod.unlinkSync (DB_REKEY_JOURNAL); } catch (e) {}
-}
-
-function dbKeysSaveToConfig (_primary, _prev, _pending)
-{
-    try
-    {
-        if (!fsMod.existsSync (CONFIG_PATH)) return false;
-        let _src = fsMod.readFileSync (CONFIG_PATH, 'utf8');
-        if (!/"db_key"\s*:/.test (_src)) return false;
-        const _hex = _primary ? _primary.toString ('hex') : '';
-        const _prevJson = JSON.stringify ((_prev || []).map (k => k.toString ('hex')));
-        _src = _src.replace (/("db_key"\s*:\s*)"[^"]*"/, '$1"' + _hex + '"');
-        if (/"db_key_prev"\s*:/.test (_src))
-            _src = _src.replace (/("db_key_prev"\s*:\s*)\[[^\]]*\]/, '$1' + _prevJson);
-        else
-            _src = _src.replace (/"db_key"\s*:\s*"[^"]*"/, '$&,\n  "db_key_prev": ' + _prevJson);
-        const _pendJson = _pending ? '"' + _pending.toString ('hex') + '"' : '""';
-        if (/"db_key_pending"\s*:/.test (_src))
-            _src = _src.replace (/("db_key_pending"\s*:\s*)"[^"]*"/, '$1' + _pendJson);
-        else
-            _src = _src.replace (/"db_key"\s*:\s*"[^"]*"/, '$&,\n  "db_key_pending": ' + _pendJson);
-        fsMod.writeFileSync (CONFIG_PATH + '.tmp', _src, 'utf8');
-        fsMod.renameSync (CONFIG_PATH + '.tmp', CONFIG_PATH);
-        return true;
-    }
-    catch (e)
-    {
-        console.log ('[' + new Date ().toLocaleString () + '] [db] новый ключ не удалось вписать в config.json: ' +
-            String ((e && e.message) || e));
-        return false;
-    }
-}
-
-async function dbRekeyRun (_newKey, _oldKeys)
-{
-    if (!DB_KEYS.some (k => k.equals (_newKey))) DB_KEYS.push (_newKey);   // пока идёт перешифровка, читаю и прежним ключом, и новым
-    const res = await dbRekey (_newKey);
-    const sum = 'перешифровано ' + (res.enc + res.plain) + ' ' +
-        plural (res.enc + res.plain, 'запись', 'записи', 'записей') +
-        ' (открытыми до этого были: ' + res.plain + ')' +
-        (res.bad ? ', пропущено нечитаемых: ' + res.bad : '') + ', неймспейсов: ' + res.ns;
-    if (res.abort) return {ok: false, res: res, sum: sum, saved: false};
-    DB_KEYS.length = 0;
-    DB_KEYS.push (_newKey);
-    for (const k of (_oldKeys || [])) if (k && !k.equals (_newKey)) DB_KEYS.push (k);
-    $dbKeyPending = null;
-    // Прежний ключ оставляю запасным (db_key_prev): если какая-то запись не перешифровалась (res.bad), она всё ещё читается
-    const saved = dbKeysSaveToConfig (_newKey, (_oldKeys || []).filter (k => k && !k.equals (_newKey)), null);
-    if (saved) rekeyJournalClear ();
-    return {ok: true, res: res, sum: sum, saved: saved};
-}
-
-function rekeyRecoverTask ()   // брошенную на середине перешифровку довожу после перезапуска -- без участия владельца
-{
-    const j = rekeyJournalRead ();
-    if (!j) return;
-    if (j.done) { rekeyJournalClear (); return; }
-    if (!BOT_RUN) return;
-    const pend = $dbKeyPending;
-    if (!pend)
-    {
-        // Ключа нет: перешифровка либо не начиналась (ключ не успел лечь в config.json), либо уже завершилась.
-        // Доводить нечего -- журнал убираю, иначе он висел бы вечно и при каждом запуске пугал владельца.
-        console.log ('[' + (d()) + '] [db] журнал перешифровки есть, а ключа db_key_pending нет -- доводить нечего, журнал убираю' +
-            ' (если какие-то записи не читаются -- верни в config.json ключ, которым они писались).');
-        rekeyJournalClear ();
-        return;
-    }
-    console.log ('[' + (d()) + '] [db] перешифровка /rekey не была доведена до конца (' +
-        new Date (j.at || 0).toLocaleString () + '): доведу сама через минуту, музыку не трогаю');
-    const t = setTimeout (async () =>
-    {
-        try
-        {
-            const r = await dbRekeyRun (pend, DB_KEYS.slice ());
-            if (!r.ok)
-                console.log ('[' + (d()) + '] [db] довести перешифровку не вышло (' + oneLine (r.res.why, 150) + '): ' + r.sum +
-                    ' -- журнал остаётся, попробую после следующего запуска');
-            else
-                console.log ('[' + (d()) + '] [db] перешифровка доведена до конца: ' + r.sum +
-                    (r.saved ? ', новый ключ вписан основным' : ', но в config.json вписать не удалось -- ключ лежит в db_key_pending'));
-        }
-        catch (e) { console.log ('[' + (d()) + '] [db] ошибка при доведении перешифровки: ' + oneLine ((e && e.message) || e)); }
-    }, 60000);
-    try { t.unref (); } catch (e) {}
-}
 
 async function db (server, namespace, id, value = undefined, item = undefined)
 {
@@ -4032,6 +3732,7 @@ client.on
     'clientReady',
     async () =>
     {
+        if ($cliHold) return;
         const _again = $bootOnce;
         console.log
         (
@@ -4791,6 +4492,19 @@ function nickDesired (server, nick, wantTag)
     const base = nickWithoutTag (server, nick);
     return wantTag ? nickWithTag (server, base) : base;
 }
+// v2.270: одно решение для sweepNicks, nickPlan и nickcheck: что делать с ником.
+// kind: 'staff' | 'add' | 'fix' | 'remove'; '' -- ник не трогаем.
+function nickSweepPlan (server, nick, opts)
+{
+    const tag = tagOf (server);
+    const s = String (nick === undefined || nick === null ? '' : nick);
+    if (!tag) return { kind: '', tag: '', nick: s, nickNew: s };
+    const staff = !!(opts && opts.staff);
+    const want = !staff && !!(opts && opts.want);
+    const nickNew = staff ? nickWithoutTag (server, s) : nickDesired (server, s, want);
+    if (nickNew === s) return { kind: '', tag, nick: s, nickNew };
+    return { kind: staff ? 'staff' : (want ? (nickHasTag (server, s) ? 'fix' : 'add') : 'remove'), tag, nick: s, nickNew };
+}
 const NICK_SETTLE_MS = 2500;        // v2.261: ждём 2–3 с: за это время события переезда/дефа улягутся,
 const NICK_RETRY_MIN_MS = 5000;     // и ник меняется один раз, а не «выдал -- снял» в соседних строках.
 const NICK_RETRY_MAX_MS = 120000;
@@ -4816,19 +4530,15 @@ function nickPlan (server, member)
     const nick = member.nickname || member.user.username;
     if (isStaff (server, member))
     {
-        const nickNew = nickWithoutTag (server, nick);
-        return nickNew === nick ? { kind: '' } : { kind: 'staff', tag: tag, nick: nick, nickNew: nickNew };
+        const p = nickSweepPlan (server, nick, { want: false, staff: true });
+        return p.kind ? p : { kind: '' };
     }
     const voiceCh = member.voice && member.voice.channel ? member.voice.channel : null;
     const voiceOwner = voiceCh ? voiceCh.permissionOverwrites.cache.get (member.id) : null;
     const owns = tagEnabled (server) && !!(voiceOwner && hasOwnerRights (voiceOwner.allow));
-    const nickNew = nickDesired (server, nick, owns);
-    if (nickNew === nick) return { kind: '' };
-    return {
-        kind: owns ? (nickHasTag (server, nick) ? 'fix' : 'add') : 'remove',
-        tag: tag, nick: nick, nickNew: nickNew,
-        channelName: voiceCh ? voiceCh.name : '',
-    };
+    const p = nickSweepPlan (server, nick, { want: owns, staff: false });
+    if (!p.kind) return { kind: '' };
+    return Object.assign (p, { channelName: voiceCh ? voiceCh.name : '' });
 }
 
 function nickLogDone (member, plan)
@@ -7269,8 +6979,7 @@ async function myDataReport (server, target, self)
     else out.push ('\n**4. Музыка:** ничего не записано');
 
     out.push ('\n**Итого в базе:** ' + rec + ' ' + plural (rec, 'запись', 'записи', 'записей') + ', ~' + bytes +
-        ' байт -- всё в одном локальном файле SQLite на машине владельца бота, никуда не отправляется' +
-        (DB_KEYS.length ? '; записи зашифрованы (AES-256-GCM)' : '') + '.');
+        ' байт -- всё в одном локальном файле SQLite на машине владельца бота, никуда не отправляется.');
     out.push ('**Чего там никогда не бывает:** текстов и истории сообщений, ников и аватаров, e-mail и телефонов, IP-адресов, платежных данных, записей голоса.');
     out.push ('**Сроки:** ' + (banHistoryLabel (server) === roleSaveLabel (server)
         ? 'роли и история -- ' + roleSaveLabel (server)
@@ -7310,26 +7019,28 @@ async function sweepNicks (server)
             if (!base || base.user.bot) continue;
             base = await memberWithRoles (server, guild, base);
             checked++;
-            const wantTag = tagEnabled (server) && hasRights && !isStaff (server, base);
+            const wantTag = tagEnabled (server) && hasRights;
+            const staff = isStaff (server, base);
             // v2.257: смотрю на сам ник в кэше: ключ, поставленный рукой, тоже поправлю.
             // Совпало -- Discord зря не дёргаю.
             const seenNick = base.partial ? '' : (base.nickname || base.user.username);
-            if (!base.partial && nickDesired (server, seenNick, wantTag) === seenNick) continue;
+            if (!base.partial && nickSweepPlan (server, seenNick, { want: wantTag, staff }).kind === '') continue;
             const freshMember = await guild.members.fetch ({user: vs.id, force: true}).catch (() => null);
             const member = freshMember || base;
             if (member.partial) continue;
             const nick = member.nickname || member.user.username;
-            const nickNew = nickDesired (server, nick, wantTag);
-            if (nickNew === nick) continue;
+            const plan = nickSweepPlan (server, nick, { want: wantTag, staff: isStaff (server, member) });
+            if (!plan.kind) continue;
+            const nickNew = plan.nickNew;
             const who = uuu (member);
             nickCancel (server, member.id);
-            if (wantTag)
+            if (plan.kind === 'fix' || plan.kind === 'add')
                 await setNickLogged (member, nickNew)
-                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] ' + (nickHasTag (server, nick) ? 'поправил' : 'выдал') + ' ключ ' + tag + ' (sweep) ' + who + ' в канале «' + channel.name + '»'); })
+                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] ' + (plan.kind === 'fix' ? 'поправил' : 'выдал') + ' ключ ' + tag + ' (sweep) ' + who + ' в канале «' + channel.name + '»'); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + who + ': ' + e.message));
             else
                 await setNickLogged (member, nickNew)
-                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (isStaff (server, member) ? '(staff) ' : '(sweep) ') + who); })
+                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (plan.kind === 'staff' ? '(staff) ' : '(sweep) ') + who); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + who + ': ' + e.message));
         }
         // v2.257: ключ положен только тому, кто СИДИТ в канале, где он владелец. Кто вне
@@ -7338,11 +7049,11 @@ async function sweepNicks (server)
         {
             if (member.partial || member.user.bot || inVoice.has (member.id)) continue;
             const nick = member.nickname || member.user.username;
-            const nickNew = nickWithoutTag (server, nick);
-            if (nickNew === nick) continue;
+            const plan = nickSweepPlan (server, nick, { want: false, staff: isStaff (server, member) });
+            if (!plan.kind) continue;
             nickCancel (server, member.id);
-            await setNickLogged (member, nickNew)
-                .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' (вне голоса) ' + uuu (member)); })
+            await setNickLogged (member, plan.nickNew)
+                .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + (plan.kind === 'staff' ? ' (staff) ' : ' (вне голоса) ') + uuu (member)); })
                 .catch (e => console.error ('[nick][sweep] ошибка для ' + uuu (member) + ': ' + e.message));
         }
         if (DEBUG && checked > 0 && (added > 0 || removed > 0))
@@ -7691,7 +7402,7 @@ function configSanityIssues ()
                 'беру состояние «ключа нет» (в config.example.json написано, что это значит для этого ключа)');
         }
     };
-    boolKeys (CONFIG_RAW, 'config.json', ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS', 'owner_mail_in_log_channel']);
+    boolKeys (CONFIG_RAW, 'config.json', ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS', 'startup_quiet', 'owner_mail_in_log_channel']);
     boolKeys (MUSIC_CFG, 'MUSIC', ['normalize', 'cache', 'cache_keep_played', 'queue_check']);
     for (let server in SERVERS)
     {
@@ -7816,7 +7527,7 @@ function configDriftIssues ()
     if (_cmp1.length)
         out.push ('подсказок (_comment) отличается от config.example.json: ' + _cmp1.length + ' -- ' +
             _cmp1.slice (0, 6).join (', ') + (_cmp1.length > 6 ? ', ...и ещё ' + (_cmp1.length - 6) : '') +
-            ' -- эталон подсказок -- в примере: скопируй текст оттуда (бот их не читает, но их читаешь ты)');
+            ' -- это не поломка: бот сам приводит подсказки к эталону при запуске и по команде node . config; значения не меняются');
     out.push ('config.json: ключей верхнего уровня ' + _topKeys + ' (в примере ' + _topKeysOf (_ex) + '), в MUSIC ' +
         _count (_cfg.MUSIC) + ' (в примере ' + _count (_ex.MUSIC) + ')' +
         (_srvBits.length ? ', у серверов ' + _srvBits.join (' и ') + ' (в примере ' + _count (_srvEx) + ')' : '') +
@@ -8044,8 +7755,8 @@ const CONFIG_ORDER = {
     TOP: [
         ['_ЧТО ЭТО'], ['_ПРО_КОММЕНТАРИИ'], ['_ПРО_ЭТАЛОН'], ['_ВЕРХНИЙ_УРОВЕНЬ'],
         ['ID', 'TOKEN', 'PREFIX'],
-        ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS'],
-        ['STARTUP_DM', 'OWNER', 'owner_mail_in_log_channel', 'db_key', 'db_key_prev'],
+        ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS', 'startup_quiet'],
+        ['STARTUP_DM', 'OWNER', 'owner_mail_in_log_channel'],
         ['privacy_url', 'show_privacy_url'],
         ['backup_minutes', 'backup_keep'],
         ['log_dir', 'log_keep_months'],
@@ -8505,6 +8216,7 @@ client.on
     'clientReady',
     async () =>
     {
+        if ($cliHold) return;
         if ($pollBooted)
         {
             console.log ('[' + (d()) + '] [gw] повторный вход -- музыка, снимок участников и отчёты уже подняты, не дублирую');
@@ -8556,8 +8268,8 @@ client.on
             // v2.265: ключи в никах проверяю сразу после запуска, не дожидаясь тика 45 с.
             await sweepNicks (server);
         }
-        if (BOT_RUN) startupSummaryBanner ('end');
         srvEnter ('');
+        if (BOT_RUN) startupSummaryBanner ('end');
         setInterval
             (
                 async () =>
@@ -9134,19 +8846,19 @@ async function dohRouteProbe ()          // свой маршрут: удачу 
     return dohProbeCache;
 }
 
-function dpiBypassProbe ()          // запущен ли обход DPI (winws.exe -- движок zapret/обхода)
+function dpiBypassProbe ()          // запущен ли обход DPI (winws.exe/winws2.exe -- движок zapret/обхода)
 {
     return new Promise (res =>
     {
         if (process.platform !== 'win32') return res (null);
         let p = null;
-        try { p = spawn ('tasklist', ['/FI', 'IMAGENAME eq winws.exe', '/NH'], { windowsHide: true }); }
+        try { p = spawn ('tasklist', ['/FO', 'CSV', '/NH'], { windowsHide: true }); }
         catch (e) { return res (null); }
         let out = '', done = false;
         const fin = v => { if (!done) { done = true; res (v); } };
         try { p.stdout.on ('data', d => { out += String (d); }); } catch (e) { }
         try { p.on ('error', () => fin (null)); } catch (e) { }
-        try { p.on ('close', () => fin (/winws\.exe/i.test (out))); } catch (e) { }
+        try { p.on ('close', () => fin (/"winws2?\.exe"/i.test (out))); } catch (e) { }
         setTimeout (() => fin (null), 2500).unref ();
     });
 }
@@ -9318,12 +9030,12 @@ async function dpiSelfHeal (reason)             // ни один путь не �
                     {
                         await dpiHealPause ();
                         fixed = (await dpiBypassProbe ()) === true;
-                        if (!fixed) missing = 'служба zapret поднялась, но движка winws.exe не видно';
+                        if (!fixed) missing = 'служба zapret поднялась, но движка winws.exe/winws2.exe не видно';
                     }
                     else missing = 'служба zapret есть, но стоит -- запустить её из бота не вышло: обычному пользователю разрешено только смотреть службу, а не запускать (нужны права администратора)';
                 }
                 else if (svc.exists && svc.running)
-                    missing = 'служба zapret работает, а движка winws.exe не видно -- нужен запуск от администратора (tools/obhod.cmd, «подобрать и запустить») -- драйвер WinDivert тут не при чём, он может быть уже установлен';
+                    missing = 'служба zapret работает, а движка winws.exe/winws2.exe не видно -- нужен запуск от администратора (tools/obhod.cmd, «подобрать и запустить») -- драйвер WinDivert тут не при чём, он может быть уже установлен';
             }
             if (!missing && !fixed)
             {
@@ -9340,7 +9052,7 @@ async function dpiSelfHeal (reason)             // ни один путь не �
                     }
                     else missing = 'хранитель в планировщике есть, но запустить его не удалось';
                 }
-                else missing = 'нет ни службы zapret, ни задачи хранителя в планировщике, а движок обхода (winws.exe) без прав администратора не запускается -- драйвер WinDivert тут не при чём, он может быть и установлен';
+                else missing = 'нет ни службы zapret, ни задачи хранителя в планировщике, а движок обхода (winws.exe/winws2.exe) без прав администратора не запускается -- драйвер WinDivert тут не при чём, он может быть и установлен';
             }
         }
     }
@@ -9419,12 +9131,12 @@ async function netFlagSet (key, val)
     try { const srv = dbServerList ()[0]; if (srv) await db (srv, 'netState', key, val); } catch (e) { }
 }
 
-function dpiEnginePids ()                        // что за winws.exe сейчас работает (только чтение)
+function dpiEnginePids ()                        // что за winws.exe/winws2.exe сейчас работает (только чтение)
 {
-    return runCapture ('tasklist.exe', ['/FI', 'IMAGENAME eq winws.exe', '/FO', 'CSV', '/NH'], 8000).then (r =>
+    return runCapture ('tasklist.exe', ['/FO', 'CSV', '/NH'], 8000).then (r =>
     {
         const pids = [];
-        const re = /"winws\.exe","(\d+)"/gi;
+        const re = /"winws2?\.exe","(\d+)"/gi;
         let m = null;
         while ((m = re.exec (String (r.out || '')))) pids.push (Number (m[1]));
         return pids;
@@ -9631,7 +9343,7 @@ async function dpiWatchTick (why)                // раз в 10 минут: ж�
         {
             dpiStat.goneTold = false;
             dpiStat.verdict = '';                    // про стратегию отдельно писать не надо: только что сказали про сам обход
-            await notifyHoster ('✅ **Обход снова работает:** движок `winws.exe` поднялся.');
+            await notifyHoster ('✅ **Обход снова работает:** движок `winws.exe`/`winws2.exe` поднялся.');
         }
         await dpiStrategyHealth (why);               // проверка стратегии осталась (у неё своя тревога); её вердикт больше не нужен: письма нет
         const k = await dpiKeeperState ();
@@ -9656,9 +9368,9 @@ async function dpiWatchTick (why)                // раз в 10 минут: ж�
     if (!hadEngine && !(svc.exists && svc.running) && !k.proc && !k.task) return;
     dpiStat.toldAt = Date.now ();
     dpiStat.goneTold = true;
-    console.error ('[' + (d()) + '] [music] обход встал: движка winws.exe больше нет (служба zapret: ' + svcWords (svc) + '; сторож: ' + keeperWords (k) + ')');
-    await notifyHoster ('⚠️ **Обход встал** -- ' + (hadEngine ? 'движка `winws.exe` больше нет' :
-        'служба обхода есть и работает, а движка `winws.exe` нет') + '.' +
+    console.error ('[' + (d()) + '] [music] обход встал: движка winws.exe/winws2.exe больше нет (служба zapret: ' + svcWords (svc) + '; сторож: ' + keeperWords (k) + ')');
+    await notifyHoster ('⚠️ **Обход встал** -- ' + (hadEngine ? 'движка `winws.exe`/`winws2.exe` больше нет' :
+        'служба обхода есть и работает, а движка `winws.exe`/`winws2.exe` нет') + '.' +
         '\n_Служба zapret: ' + svcWords (svc) + '; сторож: ' + keeperWords (k) + '._' +
         '\nЧто сделать: `node . obhod --start` -- поднять сохранённую стратегию (пара секунд), или `tools\\obhod.cmd`.' +
         (k.proc ? '\n_Сторож работает, но обход не поднял -- значит и ему не хватило прав: запусти пункт 6 в `tools\\obhod.cmd` от администратора._' : '') +
@@ -9695,7 +9407,7 @@ async function obhodCli (args)                   // node . obhod: что с об
         const r = await dpiElevatedRun (['-Restore'], 180000);
         const pids = await dpiEnginePids ();
         say (r.code === 0
-            ? 'готово: обход остановлен (winws.exe: ' + (pids.length ? 'ещё работает, pid ' + pids.join (', ') : 'не запущен') + '), служба zapret возвращена как была.'
+            ? 'готово: обход остановлен (winws.exe/winws2.exe: ' + (pids.length ? 'ещё работает, pid ' + pids.join (', ') : 'не запущен') + '), служба zapret возвращена как была.'
             : 'не вышло (код ' + r.code + '): похоже, разрешение не дали -- ничего не менял.');
         return r.code === 0 ? 0 : 1;
     }
@@ -9743,7 +9455,7 @@ async function obhodCli (args)                   // node . obhod: что с об
         const dnsOk = await directUsable ();
         const dp = dnsOk ? await directProbe () : { ok: false, why: 'youtube.com локально не резолвится' };
         say ('сейчас: ютуб ' + (dp.ok ? 'отвечает' : 'не проходит (' + (dp.why || 'нет ответа') + ')') +
-            '; обход ' + (pids.length ? 'работает (winws.exe, pid ' + pids.join (', ') + ')' : 'не запущен'));
+            '; обход ' + (pids.length ? 'работает (winws.exe/winws2.exe, pid ' + pids.join (', ') + ')' : 'не запущен'));
         const _chosen = dpiChosenInfo ();
         say (_chosen
             ? 'удачная стратегия записана: tools/zapret-work/zapret-chosen.bat (' + _chosen + ').'
@@ -9762,7 +9474,7 @@ async function obhodCli (args)                   // node . obhod: что с об
     }
     const pids = await dpiEnginePids ();
     const keeper = await dpiKeeperState ();
-    say ('движок winws.exe: ' + (pids.length ? 'работает (pid ' + pids.join (', ') + ')' : 'не запущен') +
+    say ('движок winws.exe/winws2.exe: ' + (pids.length ? 'работает (pid ' + pids.join (', ') + ')' : 'не запущен') +
         '; последняя удачная стратегия: ' + (dpiChosenInfo () || 'нет -- подбор ещё не находил рабочую'));
     say ('сторож обхода (кто следит и чинит сам): ' + keeperWords (keeper) + ' -- это запуск `obhod.cmd` с пунктом 6;');
     say ('  автозапуск -- это только то, кто поднимает сторожа при входе в систему (тот же обход.cmd, пункт 7), и это решаешь ты.');
@@ -11255,6 +10967,24 @@ async function runSelfTest ()
                     await personalRoomCreateNow (SRV, { channels: { cache: new Map (),
                         create: async () => { made++; return null; } } }, mOwn, 'lob1');
                     selfCheck ('комната: человек уже в своей комнате -- по лобби новую не создаём', made === 0);
+                }
+                {
+                    const _prevNickSrv = SERVERS[SRV];
+                    for (const _nickCase of [
+                    { key: 'ник: владелец без ключа -- ключ ставится', nick: 'Вася', opts: { want: true, staff: false }, kind: 'add' },
+                    { key: 'ник: владелец с одним ключом -- не трогаем', nick: '🔑Вася', opts: { want: true, staff: false }, kind: '' },
+                    { key: 'ник: владелец с повтором ключа -- поправить', nick: '🔑🔑Вася', opts: { want: true, staff: false }, kind: 'fix' },
+                    { key: 'ник: не владелец с ключом -- снять', nick: '🔑Вася', opts: { want: false, staff: false }, kind: 'remove' },
+                    { key: 'ник: staff с ключом -- снять как staff', nick: '🔑Вася', opts: { want: false, staff: true }, kind: 'staff' },
+                    { key: 'ник: staff без ключа -- не трогаем', nick: 'Вася', opts: { want: true, staff: true }, kind: '' },
+                    { key: 'ник: пустой tag -- не трогаем', nick: '🔑Вася', opts: { want: true, staff: false }, kind: '', emptyTag: true },
+                ])
+                {
+                    SERVERS[SRV] = Object.assign ({ name: 'selftest', allow: false }, _nickCase.emptyTag ? { tag: '' } : { tag: '🔑' });
+                    const _p = nickSweepPlan (SRV, _nickCase.nick, _nickCase.opts);
+                    selfCheck (_nickCase.key, _p.kind === _nickCase.kind);
+                }
+                    SERVERS[SRV] = _prevNickSrv;
                 }
                 selfCheck ('имя в логе: login (ник), ник без повтора и без пустых скобок',
                     uname ({username: 'vasya'}, 'Вася') === 'vasya (Вася)' &&
@@ -15726,6 +15456,7 @@ function cacheCli (args = [])
 function configCli ()
 {
     $cliOwnScreen ();
+    const cfgFix = configCommentsSync ();
     const hasTop = _k => Object.prototype.hasOwnProperty.call (CONFIG_RAW || {}, _k);
     const _mus = (CONFIG_RAW && CONFIG_RAW.MUSIC && typeof CONFIG_RAW.MUSIC === 'object') ? CONFIG_RAW.MUSIC : {};
     const hasM = _k => Object.prototype.hasOwnProperty.call (_mus, _k);
@@ -15738,7 +15469,7 @@ function configCli ()
 
     lines.push ('чем бот РЕАЛЬНО работает (только чтение; бот не запускается)');
     lines.push ('колонки: ключ | значение | откуда взято (config.json или значение по умолчанию)');
-    lines.push ('секреты не печатаю: TOKEN и db_key видно только как «задан/пусто»');
+    lines.push ('секреты не печатаю: TOKEN видно только как «задан/пусто»');
 
     sec ('верхний уровень');
         row ('ID', CONFIG_APP_ID ? CONFIG_APP_ID : (TOKEN_APP_ID ? TOKEN_APP_ID : '--'),
@@ -15747,13 +15478,12 @@ function configCli ()
     row ('TOKEN', TOKEN ? 'задан (секрет)' : 'ПУСТО -- бот не запустится', hasTop ('TOKEN') ? 'config.json' : '-- (в файле нет)');
     row ('PREFIX', orDash (PREFIX), hasTop ('PREFIX') ? 'config.json' : 'в файле нет: текстовые команды молчат');
     row ('DEBUG', YN (DEBUG), hasTop ('DEBUG') ? 'config.json' : 'по умолчанию (выкл)');
+    row ('startup_quiet (тихий запуск)', YN (STARTUP_QUIET), hasTop ('startup_quiet') ? 'config.json' : 'по умолчанию (вкл: в консоли только важное, полная сводка -- в файле лога)');
     row ('MESSAGE_CONTENT', YN (USE_MESSAGE_CONTENT), hasTop ('MESSAGE_CONTENT') ? 'config.json' : 'по умолчанию (запрашиваю)');
     row ('GUILD_MEMBERS', YN (USE_GUILD_MEMBERS), hasTop ('GUILD_MEMBERS') ? 'config.json' : 'по умолчанию (запрашиваю)');
     row ('STARTUP_DM', Array.isArray (STARTUP_DM) ? STARTUP_DM.length + ' адрес(ов)' : '--', hasTop ('STARTUP_DM') ? 'config.json' : 'по умолчанию (никому)');
-    row ('OWNER (хостинг)', OWNER_HOSTER || 'НЕ ЗАДАН (нет /rekey и контакта)', hasTop ('OWNER') ? 'config.json' : '-- (в файле нет)');
+    row ('OWNER (хостинг)', OWNER_HOSTER || 'НЕ ЗАДАН (нет контакта владельца бота)', hasTop ('OWNER') ? 'config.json' : '-- (в файле нет)');
     row ('owner_mail_in_log_channel (письма хозяину в журнал сервера)', YN (OWNER_MAIL_IN_LOG), hasTop ('owner_mail_in_log_channel') ? 'config.json' : 'по умолчанию (выкл: отчёты о здоровье бота -- только в личку)');
-    row ('db_key', DB_KEYS.length ? 'задан (шифрование ВКЛ)' : 'пусто (база открыта)', hasTop ('db_key') ? 'config.json' : '-- (в файле нет)');
-    row ('db_key_prev', Array.isArray (db_key_prev) ? db_key_prev.length + ' шт' : '0', hasTop ('db_key_prev') ? 'config.json' : 'по умолчанию (0)');
     row ('privacy_url', PRIVACY_URL ? 'задан' : 'пусто (ссылки не будет)', hasTop ('privacy_url') ? 'config.json' : '-- (в файле нет)');
     row ('show_privacy_url', YN (SHOW_PRIVACY_URL), hasTop ('show_privacy_url') ? 'config.json' : 'по умолчанию (показывать)');
     row ('backup_minutes', BACKUP_EVERY_MINUTES + (BACKUP_EVERY_MINUTES ? ' мин' : ' (только при старте и вручную)'), hasTop ('backup_minutes') ? 'config.json' : 'по умолчанию (60)');
@@ -15868,6 +15598,16 @@ function configCli ()
         for (const i of tmpl.soft) console.log ('[config]   ' + i);
         console.log ('[config]   правка: порядок, блоки и подсказки -- в config.example.json, потом то же в остальных (config.json бот при запуске приводит к виду эталона: порядок, блоки и подсказки; значения не трогает)');
     }
+    if (cfgFix.error)
+        console.log ('[config] config.json к виду эталона не привёл: ' + cfgFix.error);
+    else if (cfgFix.changed)
+        console.log ('[config] config.json приведён к виду config.example.json (значения не менялись): ' +
+            'подсказок исправлено ' + cfgFix.fixed + ', добавлено ' + cfgFix.added +
+            (cfgFix.order ? ', порядок ключей и блоки -- как в эталоне' : '') +
+            (cfgFix.list.length ? ' -- ' + cfgFix.list.slice (0, 8).join (', ') +
+                (cfgFix.list.length > 8 ? ', ...и ещё ' + (cfgFix.list.length - 8) : '') : ''));
+    else
+        console.log ('[config] config.json уже как config.example.json (порядок, блоки, подсказки)');
     console.log ('[config] все ключи и пояснения к ним -- config.example.json; здесь только то, что бот взял сейчас');
     return tmpl.hard.length ? 1 : 0;
 }
@@ -17107,9 +16847,13 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
     };
     (async () =>
     {
-        const _srvList = Object.keys (SERVERS).filter (id => SERVERS[id] && SERVERS[id].allow && /^\d{17,20}$/.test (id));
+        const _only = String (process.argv[3] || '').trim ();
+        const _allSrv = Object.keys (SERVERS).filter (id => SERVERS[id] && SERVERS[id].allow && /^\d{17,20}$/.test (id));
+        const _srvList = _only ? _allSrv.filter (id => id === _only) : _allSrv;
         if (!_srvList.length)
-            return _fin (1, 'нет включённых серверов (allow: true) -- проверять нечего');
+            return _fin (1, _only
+                ? 'сервер ' + _only + ' не найден среди включённых (allow: true) -- проверять нечего'
+                : 'нет включённых серверов (allow: true) -- проверять нечего');
         const _cli = new Client ({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
         const _ready = new Promise (res =>
         {
@@ -17162,23 +16906,22 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
                 if (!_m || _m.partial) continue;
                 const _ow = _ch.permissionOverwrites && _ch.permissionOverwrites.cache
                     ? _ch.permissionOverwrites.cache.get (_vs.id) : null;
-                const _want = tagEnabled (_srv) && hasOwnerRights (_ow && _ow.allow) && !isStaff (_srv, _m);
+                const _want = tagEnabled (_srv) && hasOwnerRights (_ow && _ow.allow);
                 const _nick = _m.nickname || _m.user.username;
-                const _new = nickDesired (_srv, _nick, _want);
+                const _p = nickSweepPlan (_srv, _nick, { want: _want, staff: isStaff (_srv, _m) });
                 _checked++;
-                if (_new === _nick) continue;
-                if (_want)
+                if (!_p.kind) continue;
+                if (_p.kind === 'fix' || _p.kind === 'add')
                 {
-                    const _had = nickHasTag (_srv, _nick);
-                    if (_had) _fix++; else _add++;
-                    _lines.push ((_had ? 'поправил бы' : 'выдал бы') + ' ключ ' + _tag + ' ' + uuu (_m) +
-                        ' в канале «' + _ch.name + '»: было "' + _nick + '", стало "' + _new + '"');
+                    if (_p.kind === 'fix') _fix++; else _add++;
+                    _lines.push ((_p.kind === 'fix' ? 'поправил бы' : 'выдал бы') + ' ключ ' + _tag + ' ' + uuu (_m) +
+                        ' в канале «' + _ch.name + '»: было "' + _nick + '", стало "' + _p.nickNew + '"');
                 }
                 else
                 {
                     _rem++;
-                    _lines.push ('снял бы ключ ' + _tag + (isStaff (_srv, _m) ? ' (staff) ' : ' (нет прав владельца в канале) ') +
-                        uuu (_m) + ': было "' + _nick + '", стало "' + _new + '"');
+                    _lines.push ('снял бы ключ ' + _tag + (_p.kind === 'staff' ? ' (staff) ' : ' (нет прав владельца в канале) ') +
+                        uuu (_m) + ': было "' + _nick + '", стало "' + _p.nickNew + '"');
                 }
             }
             // кто вне голоса, но с ключом: список участников беру через REST (как снимок бота)
@@ -17203,11 +16946,11 @@ if (/^nickcheck$/i.test (String (process.argv[2] || '')))
                 {
                     if (_inVoice.has (_raw.user.id) || _raw.user.bot) continue;
                     const _nick = _raw.nick || _raw.user.username || '';
-                    const _new = nickWithoutTag (_srv, _nick);
-                    if (_new === _nick) continue;
+                    const _p = nickSweepPlan (_srv, _nick, { want: false, staff: false });
+                    if (!_p.kind) continue;
                     _out++;
                     _lines.push ('снял бы ключ ' + _tag + ' (вне голоса) ' + uname (_raw.user, _raw.nick) +
-                        ': было "' + _nick + '", стало "' + _new + '"');
+                        ': было "' + _nick + '", стало "' + _p.nickNew + '"');
                 }
             console.log ('[nickcheck] сервер «' + _name + '»: tag_add ' + (tagEnabled (_srv) ? 'включён' : 'выключен') +
                 ', ключ «' + _tag + '», в голосе ' + _checked +
@@ -18161,8 +17904,6 @@ if (BOT_RUN)
     const _stopWatch = setInterval (botStopWatchTick, 3000);
     if (_stopWatch.unref) _stopWatch.unref ();
 }
-
-if (BOT_RUN) setTimeout (rekeyRecoverTask, 5000);   // хвост прерванной перешифровки довожу после того, как музыка поднялась
 
 const MUSIC_STREAM_RETRIES = 3;
 
@@ -23537,10 +23278,6 @@ const musicCommands =
             o.setName ('user')
              .setDescription ('О ком посмотреть (только админ/модер; без него -- о себе)')),
     new SlashCommandBuilder ()
-        .setName ('rekey')
-        .setDescription ('Сменить ключ шифрования базы (только владелец бота)')
-        .setDefaultMemberPermissions (PermissionsBitField.Flags.Administrator),
-    new SlashCommandBuilder ()
         .setName ('queue')
         .setDescription ('Показать очередь треков')
         .addIntegerOption (o =>
@@ -24891,47 +24628,6 @@ client.on ('interactionCreate', async (interaction) =>
         return interaction.editReply ('✅ Лобби создано: <#' + ch.id + '> ' + (cat ? 'в категории «' + cat.name + '»' : 'в корне') + '.\n' +
             'Заход в него создаёт человеку личную комнату на этом уровне. Категорию лобби можно сменить переносом канала -- комнаты будут создаваться там же, где лобби. Ещё одно лобби -- ещё раз `/lobby`.');
     }
-    if (name === 'rekey')
-    {
-        if (!isBotOwner (interaction.user.id))
-            return interaction.reply ({ content: '🚫 Команда только для владельца бота (id в ключе `OWNER` конфига)' +
-                (OWNER_HOSTER ? '' : '; сейчас `OWNER` не заполнен -- команда недоступна никому') + '.',
-                flags: MessageFlags.Ephemeral });
-        await interaction.deferReply ({ flags: MessageFlags.Ephemeral });
-        const who = interaction.member ? uuu (interaction.member) : interaction.user.username;
-        const oldKeys = DB_KEYS.slice ();
-        console.log ('[' + (d()) + '] [db] ' + who + ' запустил /rekey: перешифровываю базу новым ключом');
-        const newKey = crypto.randomBytes (32);
-        if (!rekeyJournalWrite ({at: Date.now (), pid: process.pid, from: who}))
-            return interaction.editReply ('⚠️ Перешифровку не начинаю: не удалось записать журнал `db_rekey.journal` в папке бота -- если процесс закрыть в середине, часть записей осталась бы под ключом, которого нет в `config.json`. Проверь права на папку и повтори `/rekey`.');
-        $dbKeyPending = newKey;
-        if (!dbKeysSaveToConfig (oldKeys[0] || null, oldKeys.slice (1), newKey))
-        {
-            $dbKeyPending = null;
-            rekeyJournalClear ();
-            return interaction.editReply ('⚠️ Перешифровку не начинаю: не удалось вписать новый ключ запасным (`db_key_pending`) в `config.json` -- без этой записи закрытие процесса в середине сделало бы часть записей нечитаемыми. Проверь права на файл и повтори.');
-        }
-        const run = await dbRekeyRun (newKey, oldKeys);
-        const sum = run.sum;
-        if (!run.ok)
-        {
-            console.log ('[' + (d()) + '] [db] /rekey ПРЕРВАН (' + run.res.why + '): ' + sum + '; ключ лежит запасным (db_key_pending), журнал оставлен -- доведу после перезапуска');
-            setTimeout (rekeyRecoverTask, 60000);
-            return interaction.editReply ('⚠️ Перешифровка прервана: `' + oneLine (run.res.why, 120) + '`. ' + sum + ' Новый ключ записан запасным (`db_key_pending`) -- данные читаются и переживут перезапуск. Журнал оставлен: бот сам доведёт перешифровку через минуту после перезапуска (или повтори `/rekey`).');
-        }
-        console.log ('\n' + '='.repeat (62));
-        console.log (' [db] НОВЫЙ КЛЮЧ ШИФРОВАНИЯ БАЗЫ (ключ db_key): ' + newKey.toString ('hex'));
-        console.log (' [db] ' + (run.saved ? 'уже вписан в config.json (прежний ключ оставлен запасным в db_key_prev)' : 'ВПИСАТЬ В config.json НЕ УДАЛОСЬ -- сделай вручную (ключ лежит в db_key_pending)'));
-        console.log (' [db] сохрани его отдельно: без этого ключа записи базы не читаются.');
-        console.log (' [db] в файл лога ключ не пишу -- он есть только в этом окне консоли.');
-        console.log ('='.repeat (62) + '\n');
-        console.log ('[' + (d()) + '] [db] ' + who + ' завершил /rekey: ' + sum);
-        return interaction.editReply ('🔐 База перешифрована новым ключом.\n' + sum +
-            '\nНовый ключ ' + (run.saved ? 'уже вписан в `config.json` (`db_key`), прежний оставлен запасным (`db_key_prev`)'
-                : '**вписать в `config.json` не удалось** -- возьми его из консоли бота (он же лежит в `db_key_pending`)') +
-            '; ключ также напечатан **в консоли бота** (в Discord не отправляю: оттуда он ушёл бы на серверы Discord), а в файл лога он не попадает.' +
-            '\nСохрани его отдельно от config.json -- без него записи базы не читаются. Перезапуск не нужен.');
-    }
     if (!['play','join','stop','skip','pause','resume','seek','queue','nowplaying','history','health','leave','remove','clear','jump','move','push','repeat','repeat-list','filter'].includes (name)) return;
     if (name === 'health')
     {
@@ -25253,7 +24949,7 @@ client.on ('interactionCreate', async (interaction) =>
     }
 });
 
-client.once ('clientReady', () => registerMusicCommands ());
+client.once ('clientReady', () => { if ($cliHold) return; registerMusicCommands (); });
 
 for (const _cfgIssue of configSanityIssues ())
     console.log ('[' + (d()) + '] [config] ' + _cfgIssue);
