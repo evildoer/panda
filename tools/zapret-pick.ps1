@@ -75,10 +75,10 @@ function IsAdmin
 function Get-EnginePath($p)
 {
     if (-not $p) { return '' }
-    $e2 = Join-Path $p 'bin\winws2.exe'
-    if (Test-Path $e2) { return $e2 }
-    $e1 = Join-Path $p 'bin\winws.exe'
-    if (Test-Path $e1) { return $e1 }
+    foreach ($name in @('bin\winws2.exe', 'bin\winws.exe')) {
+        $e = Join-Path $p $name
+        if (Test-Path $e) { return $e }
+    }
     return ''
 }
 
@@ -90,6 +90,7 @@ function Test-EngineDir($p)
 function Find-EngineSubdir($root, $filter = '')
 {
     if (-not $root -or -not (Test-Path $root)) { return '' }
+    if (-not $filter -and (Test-EngineDir $root)) { return (Resolve-Path $root).Path }
     if ($filter) { $dirs = @(Get-ChildItem -Path $root -Directory -Filter $filter -ErrorAction SilentlyContinue | Where-Object { Test-EngineDir $_.FullName }) }
     else { $dirs = @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Where-Object { Test-EngineDir $_.FullName }) }
     foreach ($d in $dirs) { if (Test-Path (Join-Path $d.FullName 'bin\winws2.exe')) { return $d.FullName } }
@@ -141,7 +142,6 @@ function Fetch-Engine([bool]$Force)
 function Find-ZapretDir
 {
     if ($ZapretDir -and (Test-EngineDir $ZapretDir)) { return (Resolve-Path $ZapretDir).Path }
-    if (Test-EngineDir $ZapretRoot) { return $ZapretRoot }
     $found = Find-EngineSubdir $ZapretRoot
     if ($found) { return $found }
 
@@ -333,14 +333,12 @@ function Get-Strategies($dir)
         }
         if ($joined -notmatch '(?i)winws2?\.exe') { continue }
         $wargs = ($joined -replace '(?is)^.*?winws2?\.exe"?', '').Trim()
-        $wargs = $wargs.Replace('%BIN%', $bin)
-        $wargs = $wargs.Replace('%LISTS%', $lists)
-        $wargs = $wargs.Replace('%LUA%', $lua)
-        $wargs = $wargs.Replace('%YoutubeWSOptions%', $ws.Options)
-        $wargs = $wargs.Replace('%YoutubeWSProfile%', $ws.Profile)
-        $wargs = $wargs.Replace('%GameFilterTCP%', $gf.TCP)
-        $wargs = $wargs.Replace('%GameFilterUDP%', $gf.UDP)
-        $wargs = $wargs.Replace('%GameFilter%', $gf.Game)
+        $vars = @{
+            '%BIN%' = $bin; '%LISTS%' = $lists; '%LUA%' = $lua
+            '%YoutubeWSOptions%' = $ws.Options; '%YoutubeWSProfile%' = $ws.Profile
+            '%GameFilterTCP%' = $gf.TCP; '%GameFilterUDP%' = $gf.UDP; '%GameFilter%' = $gf.Game
+        }
+        foreach ($k in $vars.Keys) { $wargs = $wargs.Replace($k, [string]$vars[$k]) }
         if ($wargs -match '%') { continue }   # остались нераскрытые переменные -- пресет пропускаю
         $out += [pscustomobject]@{ Name = $f.BaseName; Args = $wargs }
     }
@@ -448,23 +446,20 @@ function Restore-Service($wasRunning)
 function Run-Pick($extraArgs, [bool]$elevate, [bool]$wait)
 {
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath) + $extraArgs
+    $opts = @{ FilePath = 'powershell.exe'; ArgumentList = $a }
     if ($elevate -and -not (IsAdmin))
     {
         W ('прошу права для: ' + ($extraArgs -join ' '))
-        if ($wait) { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $a -Wait }
-        else { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $a | Out-Null }
+        $opts.Verb = 'RunAs'
     }
-    else
-    {
-        if ($wait) { Start-Process -FilePath 'powershell.exe' -ArgumentList $a -NoNewWindow -Wait }
-        else { Start-Process -FilePath 'powershell.exe' -ArgumentList $a -NoNewWindow | Out-Null }
-    }
+    else { $opts.NoNewWindow = $true }
+    if ($wait) { $opts.Wait = $true }
+    Start-Process @opts | Out-Null
 }
 
 function Show-Menu
 {
     $empty = 0
-    $quit = $false
     while ($true)
     {
         Write-Host ''
@@ -508,11 +503,9 @@ function Show-Menu
             '8' { Run-Pick @('-AutostartOff') $true $true }
             '9' { Run-Pick @('-Stop') $true $true }
             '0' { Run-Pick @('-Restore') $true $true }
-            'q' { $quit = $true }
+            'q' { return }
             default { Write-Host '  Не понял выбор.'; Start-Sleep -Seconds 1 }
         }
-        # break внутри switch выходит из switch, а не из цикла -- выход делаю отдельно
-        if ($quit) { break }
     }
 }
 
@@ -616,7 +609,6 @@ function Invoke-Keeper($Winws, $Strategies, $WasRunning)
                 }
             }
         }
-        $first = $false
         Start-Sleep -Seconds ($Every * 60)
     }
 }
