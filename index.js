@@ -1617,18 +1617,40 @@ const HELP_TEXT =
     '\n' +
     'Не работает, непонятно или бот выключен -- напиши ';
 
-// Контакты в справке: владелец хостинга (OWNER) и владелец сервера (owner_server).
+// v2.274: owner_server -- один id, список id или строка через запятую/пробел.
+// Возвращает верные id без повторов; неверные значения собирает отдельно.
+function ownerServerParse (raw)
+{
+    if (raw === undefined || raw === null) return { ids: [], bad: [], typeBad: false };
+    const arr = Array.isArray (raw) ? raw : (typeof raw === 'string' ? raw.split (/[\s,;]+/) : null);
+    if (!arr) return { ids: [], bad: [], typeBad: true };
+    const ids = [], bad = [];
+    for (const p of arr)
+    {
+        const id = String (p === undefined || p === null ? '' : p).trim ();
+        if (!id) continue;
+        if (!/^\d{17,20}$/.test (id)) { if (!bad.includes (id)) bad.push (id); continue; }
+        if (!ids.includes (id)) ids.push (id);
+    }
+    return { ids, bad, typeBad: false };
+}
+
+// Контакты в справке: владелец хостинга (OWNER) и владельцы сервера (owner_server).
 // Каждый показывается, только если заполнен и не скрыт ключом show_owner_*.
 function contactsText (server)
 {
     const s = SERVERS[server] || {};
     const list = [];
     const hoster = (s.show_owner_hoster === false) ? '' : OWNER_HOSTER;
-    const owner = (s.show_owner_server === false)
-        ? ''
-        : (/^\d{17,20}$/.test (String (s.owner_server || '')) ? String (s.owner_server) : '');
-    if (hoster) list.push (u (hoster) + ' (хостинг бота)');
-    if (owner && owner !== hoster) list.push (u (owner) + ' (владелец сервера)');
+    const shown = new Set ();
+    if (hoster) { list.push (u (hoster) + ' (хостинг бота)'); shown.add (hoster); }
+    const owners = (s.show_owner_server === false) ? [] : ownerServerParse (s.owner_server).ids;
+    for (const id of owners)
+    {
+        if (shown.has (id)) continue;
+        shown.add (id);
+        list.push (u (id) + (id === OWNER_HOSTER ? ' (хостинг бота)' : ' (владелец сервера)'));
+    }
     return list.length ? list.join (', ') : 'администрации сервера';
 }
 
@@ -4016,6 +4038,8 @@ const NICK_RETRY_MIN_MS = 5000;     // и ник меняется один ра�
 const NICK_RETRY_MAX_MS = 120000;
 const $nickJobs = new Map ();       // ключ server:id -> одна отложенная смена ника
 const $nickErrAt = new Map ();      // ключ server:id|текст -> когда уже писали об ошибке (чтобы не спамить)
+const NICK_SAME_MS = 15000;         // v2.274: тот же ник, отправленный секунды назад, повторно не шлём
+const $nickWrote = new Map ();      // ключ server:id -> { nick, at } последняя удачная запись ника
 
 async function setNickLogged (member, newNick)
 {
@@ -4075,6 +4099,7 @@ function nickCancel (server, id)
     const key = String (server) + ':' + String (id);
     const job = $nickJobs.get (key);
     if (!job) return;
+    if (job.running) { job.cancelled = true; $nickJobs.delete (key); job.done (); return; }
     clearTimeout (job.timer);
     $nickJobs.delete (key);
     job.done ();
@@ -4083,55 +4108,78 @@ function nickCancel (server, id)
 async function nickRunJob (job)
 {
     if ($nickJobs.get (job.key) !== job) return;
+    if (job.running) return;
     if (job.notBefore && Date.now () < job.notBefore)
     {
         job.timer = setTimeout (() => { void nickRunJob (job); }, job.notBefore - Date.now ());
         return;
     }
-    $nickJobs.delete (job.key);
     job.timer = null;
+    job.running = true;
     const server = job.server;
     let member = job.member;
+    let keep = false;
     try
     {
-        const guild = client.guilds.cache.get (server);
-        const fresh = guild && guild.members && guild.members.cache ? guild.members.cache.get (member.id) : null;
-        if (fresh) member = fresh;
-    }
-    catch (e) { }
-    // Проверяю всё заново прямо перед сменой: пока ждали, человек мог уйти из канала,
-    // потерять права или получить роль staff -- тогда ник не трогаем.
-    const plan = nickPlan (server, member);
-    if (!plan || !plan.kind) { job.done (); return; }
-    try
-    {
-        await setNickLogged (member, plan.nickNew);
-        nickLogDone (member, plan);
-        job.done ();
-    }
-    catch (e)
-    {
-        const code = (e && e.code) || (e && e.rawError && e.rawError.code);
-        const raSec = Number ((e && e.rawError && e.rawError.retry_after) || (e && e.retryAfter) || 0);
-        if (code === 429 || /rate.?limit/i.test (String ((e && e.message) || '')))
+        try
         {
-            const wait = Math.min (NICK_RETRY_MAX_MS, Math.max (NICK_RETRY_MIN_MS, Math.round (raSec * 1000) || NICK_RETRY_MIN_MS));
-            job.notBefore = Date.now () + wait;
-            const rk = job.key + '|limit';
-            const now = Date.now ();
-            if (now - ($nickErrAt.get (rk) || 0) > 60 * 1000)
-            {
-                $nickErrAt.set (rk, now);
-                console.log ('[' + (d()) + '] [nick] Discord просит подождать (лимит смены ника): ' + uuu (member) +
-                    ' -- повторю через ' + Math.round (wait / 1000) + ' с');
-            }
-            job.timer = setTimeout (() => { void nickRunJob (job); }, wait);
-            $nickJobs.set (job.key, job);
-            return;
+            const guild = client.guilds.cache.get (server);
+            const fresh = guild && guild.members && guild.members.cache ? guild.members.cache.get (member.id) : null;
+            if (fresh) member = job.member = fresh;
         }
-        if (code !== 10007 && code !== 40032 && code !== 10013)
-            nickErrSay (job.key, member, oneLine ((e && e.message) || e, 150));
+        catch (e) { }
+        // Проверяю всё заново прямо перед сменой: пока ждали, человек мог уйти из канала,
+        // потерять права или получить роль staff -- тогда ник не трогаем.
+        const plan = nickPlan (server, member);
+        if (!plan || !plan.kind || job.cancelled) return;
+        // v2.274: тот же ник уже отправили в Discord секунды назад -- второй раз не дёргаем
+        // (кэш участника может ещё не знать о смене, а Discord уже её сделал).
+        const wrote = $nickWrote.get (job.key);
+        if (wrote && wrote.nick === plan.nickNew && wrote.kind === plan.kind &&
+            Date.now () - wrote.at < NICK_SAME_MS) return;
+        try
+        {
+            await setNickLogged (member, plan.nickNew);
+            $nickWrote.set (job.key, { nick: plan.nickNew, kind: plan.kind, at: Date.now () });
+            if ($nickWrote.size > 500)
+                for (const [kk, w] of $nickWrote)
+                    if (Date.now () - w.at >= NICK_SAME_MS) $nickWrote.delete (kk);
+            if (!job.cancelled) nickLogDone (member, plan);
+        }
+        catch (e)
+        {
+            const code = (e && e.code) || (e && e.rawError && e.rawError.code);
+            const raSec = Number ((e && e.rawError && e.rawError.retry_after) || (e && e.retryAfter) || 0);
+            if (code === 429 || /rate.?limit/i.test (String ((e && e.message) || '')))
+            {
+                const wait = Math.min (NICK_RETRY_MAX_MS, Math.max (NICK_RETRY_MIN_MS, Math.round (raSec * 1000) || NICK_RETRY_MIN_MS));
+                job.notBefore = Date.now () + wait;
+                const rk = job.key + '|limit';
+                const now = Date.now ();
+                if (now - ($nickErrAt.get (rk) || 0) > 60 * 1000)
+                {
+                    $nickErrAt.set (rk, now);
+                    console.log ('[' + (d()) + '] [nick] Discord просит подождать (лимит смены ника): ' + uuu (member) +
+                        ' -- повторю через ' + Math.round (wait / 1000) + ' с');
+                }
+                job.timer = setTimeout (() => { void nickRunJob (job); }, wait);
+                $nickJobs.set (job.key, job);
+                keep = true;
+                return;
+            }
+            if (code !== 10007 && code !== 40032 && code !== 10013)
+                nickErrSay (job.key, member, oneLine ((e && e.message) || e, 150));
+        }
+    }
+    finally
+    {
+        job.running = false;
+        if (keep) return;
+        if ($nickJobs.get (job.key) === job) $nickJobs.delete (job.key);
+        const again = job.again && !job.cancelled;
+        job.again = false;
         job.done ();
+        if (again) modNick (server, job.member, 0).catch (console.error);
     }
 }
 
@@ -4151,10 +4199,17 @@ function modNick (server, member, waitMs = NICK_SETTLE_MS)
     {
         let done;
         const promise = new Promise (r => { done = r; });
-        job = { key: key, server: server, member: member, promise: promise, done: done, timer: null, notBefore: 0 };
+        job = { key: key, server: server, member: member, promise: promise, done: done, timer: null, notBefore: 0,
+            running: false, again: false, cancelled: false };
         $nickJobs.set (key, job);
     }
     job.member = member;
+    if (job.running)
+    {
+        // v2.274: смена уже идёт -- не заводим второй запрос, а один раз проверим после неё
+        job.again = true;
+        return job.promise;
+    }
     if (job.timer) clearTimeout (job.timer);
     const wait = Math.max (0, Number (waitMs) || 0);
     const left = job.notBefore ? Math.max (0, job.notBefore - Date.now ()) : 0;
@@ -6960,9 +7015,17 @@ function configSanityIssues ()
         else if (s.show_privacy_url === true && !PRIVACY_URL)
             out.push ('сервер ' + nm + ': show_privacy_url: true, но верхний privacy_url пуст -- ' +
                 'показывать нечего (ссылка появится, как только её впишут)');
-        if (has (s.owner_server) && !idOk (s.owner_server))
-            out.push ('сервер ' + nm + ': owner_server = "' + s.owner_server + '": не похоже на id -- ' +
-                'в помощи он не показывается');
+        if (has (s.owner_server))
+        {
+            const _os = ownerServerParse (s.owner_server);
+            if (_os.typeBad)
+                out.push ('сервер ' + nm + ': owner_server = ' + JSON.stringify (s.owner_server) + ': ожидается id, ' +
+                    'список id или строка через запятую -- в помощи он не показывается');
+            else if (_os.bad.length)
+                out.push ('сервер ' + nm + ': owner_server: не похоже на id: ' + _os.bad.slice (0, 5).join (', ') +
+                    (_os.bad.length > 5 ? ', ...и ещё ' + (_os.bad.length - 5) : '') +
+                    ' -- такие значения пропускаю, в помощи их не будет');
+        }
         if (s.tag !== undefined && s.tag !== null && typeof s.tag !== 'string')
             out.push ('сервер ' + nm + ': tag = ' + JSON.stringify (s.tag) + ': ожидается строка ' +
                 '(символ или несколько, по умолчанию 🔑) -- беру значение по умолчанию');
@@ -10656,6 +10719,76 @@ async function runSelfTest ()
                         await pBack;
                         selfCheck ('ключ: пока ждём, ключ уже поставили -- второй раз не трогаем',
                             mBack.nickname === TAG_DEFAULT + 'Назад' && mBack.calls.length === 0, mBack.nickname);
+                    }
+                    {
+                        // v2.274: пока смена ника идёт, второй вызов не шлёт Discord ещё раз,
+                        // и тот же ник из устаревшего кэша тоже не шлётся повторно.
+                        setSrv ({ tag_add: true });
+                        let slowCalls = 0;
+                        const mSlow = mkNickMember ('u1', 'Медленный', ownCh);
+                        mSlow.setNickname = async v =>
+                        {
+                            slowCalls++;
+                            await new Promise (r => setTimeout (r, 30));
+                            mSlow.nickname = v;
+                        };
+                        const pA = modNick (SRV, mSlow, 0);
+                        await new Promise (r => setTimeout (r, 5));
+                        const pB = modNick (SRV, mSlow, 0);
+                        await Promise.all ([pA, pB]);
+                        await new Promise (r => setTimeout (r, 50));
+                        selfCheck ('ключ: вызов во время смены ника -- Discord не дёргается второй раз',
+                            slowCalls === 1 && mSlow.nickname === TAG_DEFAULT + 'Медленный', slowCalls + ' / ' + mSlow.nickname);
+                        const mStaleCopy = mkNickMember ('u1', 'Медленный', ownCh);
+                        await modNick (SRV, mStaleCopy, 0);
+                        selfCheck ('ключ: устаревший ник в кэше сразу после записи -- в Discord не шлём',
+                            mStaleCopy.calls.length === 0, mStaleCopy.calls.length);
+                    }
+                }
+                {
+                    // v2.274: owner_server -- один id, список или строка через запятую;
+                    // повторы убираются, OWNER показывается один раз как хостинг бота.
+                    const idA = '111111111111111111', idB = '222222222222222222';
+                    setSrv ({ show_owner_hoster: false, owner_server: [idA, idB, idA, 'мусор', ''] });
+                    const tList = contactsText (SRV);
+                    selfCheck ('контакты: список id -- каждый один раз, неверные пропущены',
+                        tList.includes (u (idA)) && tList.includes (u (idB)) &&
+                        tList.split (u (idA)).length === 2 && tList.split (u (idB)).length === 2 &&
+                        !tList.includes ('мусор') && tList.includes ('владелец сервера'), tList);
+                    setSrv ({ show_owner_hoster: false, owner_server: ' ' + idA + ', ' + idB + ' ,' + idA });
+                    const tCsv = contactsText (SRV);
+                    selfCheck ('контакты: строка через запятую -- те же два контакта',
+                        tCsv.includes (u (idA)) && tCsv.includes (u (idB)) &&
+                        tCsv.split (u (idA)).length === 2 && tCsv.split (u (idB)).length === 2, tCsv);
+                    setSrv ({ show_owner_hoster: false, owner_server: [idA, idB] });
+                    SERVERS[SRV].show_owner_server = false;
+                    selfCheck ('контакты: show_owner_server: false скрывает весь список',
+                        contactsText (SRV) === 'администрации сервера', contactsText (SRV));
+                    setSrv ({ show_owner_hoster: false, owner_server: [] });
+                    selfCheck ('контакты: пусто -- администрации сервера',
+                        contactsText (SRV) === 'администрации сервера', contactsText (SRV));
+                    setSrv ({ show_owner_hoster: false, owner_server: 'не id' });
+                    selfCheck ('контакты: только неверные значения -- администрации сервера',
+                        contactsText (SRV) === 'администрации сервера', contactsText (SRV));
+                    if (OWNER_HOSTER)
+                    {
+                        setSrv ({ show_owner_hoster: true, owner_server: [OWNER_HOSTER, idA, OWNER_HOSTER] });
+                        const tOwn = contactsText (SRV);
+                        selfCheck ('контакты: OWNER в списке -- один раз как хостинг бота',
+                            tOwn.split (u (OWNER_HOSTER)).length === 2 && tOwn.includes (u (OWNER_HOSTER) + ' (хостинг бота)') &&
+                            !tOwn.includes ('владелец сервера') === false && tOwn.includes (u (idA) + ' (владелец сервера)'), tOwn);
+                        setSrv ({ show_owner_hoster: false, owner_server: [OWNER_HOSTER, idA] });
+                        const tOwn2 = contactsText (SRV);
+                        selfCheck ('контакты: OWNER в списке при скрытом хостинге -- всё равно один раз как хостинг бота',
+                            tOwn2.split (u (OWNER_HOSTER)).length === 2 && tOwn2.includes (u (OWNER_HOSTER) + ' (хостинг бота)'), tOwn2);
+                    }
+                    else
+                    {
+                        setSrv ({ show_owner_hoster: true, owner_server: [idA, idB] });
+                        const tNoHost = contactsText (SRV);
+                        selfCheck ('контакты: OWNER не задан -- показываются только владельцы сервера',
+                            tNoHost.includes (u (idA) + ' (владелец сервера)') && tNoHost.includes (u (idB) + ' (владелец сервера)') &&
+                            !tNoHost.includes ('хостинг бота'), tNoHost);
                     }
                 }
                 {
@@ -15047,8 +15180,15 @@ function configCli ()
                          'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_no_speak',
                          'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat',
                          'welcome_channel', 'welcome_message',
-                         'welcome_public_channel', 'welcome_public_message', 'owner_server'])
+                         'welcome_public_channel', 'welcome_public_message'])
             row (k, orDash (s[k]), has (k) ? 'config.json' : '-- (в файле нет)');
+        {
+            const _os = ownerServerParse (s.owner_server);
+            row ('owner_server', _os.ids.length
+                    ? _os.ids.join (', ') + (_os.bad.length ? ' (пропущено неверных: ' + _os.bad.length + ')' : '')
+                    : orDash (s.owner_server),
+                has ('owner_server') ? 'config.json' : '-- (в файле нет)');
+        }
         row ('role_for_manage_toggle', roleForManageAll (id) ? 'нет -- доп. права всем владельцам канала' : 'да -- только с ролью role_for_manage',
             has ('role_for_manage_toggle') ? 'config.json' : 'по умолчанию (да)');
         row ('channel_rights_dm_toggle', channelRightsDmOn (id) ? 'да -- ЛС при ручной правке прав канала' : 'нет -- без ЛС (журнал остаётся)',
