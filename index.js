@@ -697,7 +697,7 @@ const CONSOLE_HELP =
     ['node . help',               'этот список'],
     ['node . dump [id]',          'посмотреть базу глазами (только чтение, бот не запускается)'],
     ['node . net',                'разбор сети: сколько знаем имён и адресов, кто отвечает, что подписано, что давно'],
-    ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца и ключ'],
+    ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца, config.json'],
     ['node . config',             'чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона (значения не меняются; бот не запускается)'],
     ['node . files',              'что за каждый файл в папке и что можно удалять'],
     ['node . cache [--clear]',    'кэш музыки: что скачано, сколько занимает, чего ещё не хватает в запасе по очереди, что удалять (--clear -- стереть всё)'],
@@ -876,201 +876,6 @@ if (!BOT_RUN && cliCmdName)
 const dbRawStr = (_raw) => Buffer.isBuffer (_raw) ? _raw.toString ('utf8')
     : String (_raw === undefined || _raw === null ? '' : _raw);
 
-const LEGACY_DB_KEY_NAMES = ['db_key', 'db_key_prev', 'db_key_pending',
-    'db_key_comment', 'db_key_prev_comment', 'db_key_pending_comment'];
-
-// Достаёт из текста config.json ключи верхнего уровня (включая многострочные массивы и объекты).
-// Файл не трогается, если после удаления JSON не читается или значения разошлись.
-function configRemoveTopKeys (raw, keys)
-{
-    const res = { raw: raw, removed: 0, error: '' };
-    let obj;
-    try { obj = JSON.parse (raw); }
-    catch (e) { res.error = 'JSON не читается: ' + oneLine ((e && e.message) || e, 120); return res; }
-    if (!obj || typeof obj !== 'object' || Array.isArray (obj)) return res;
-    const drop = keys.filter (k => Object.prototype.hasOwnProperty.call (obj, k));
-    if (!drop.length) return res;
-    const eol = raw.indexOf ('\r\n') >= 0 ? '\r\n' : '\n';
-    const lines = raw.split (/\r?\n/);
-    for (const key of drop)
-    {
-        const re = new RegExp ('^[ \\t]*"' + key.replace (/[.*+?^${}()|[\]\\]/g, '\\$&') + '"\\s*:');
-        const start = lines.findIndex (l => re.test (l));
-        if (start < 0) { res.error = 'ключ ' + key + ' не найден в тексте -- файл не тронут'; return res; }
-        let depth = 0, str = false, esc = false, end = start;
-        for (let ln = start; ln < lines.length; ln++)
-        {
-            const line = lines[ln];
-            const from = ln === start ? line.indexOf (':') + 1 : 0;
-            for (let i = from; i < line.length; i++)
-            {
-                const ch = line[i];
-                if (str) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') str = false; }
-                else if (ch === '"') str = true;
-                else if (ch === '{' || ch === '[') depth++;
-                else if (ch === '}' || ch === ']') depth--;
-            }
-            if (!str && depth <= 0) { end = ln; break; }
-        }
-        lines.splice (start, end - start + 1);
-    }
-    let out = lines.join (eol).replace (/,([ \t]*\r?\n[ \t]*\})/, '$1').replace (/\n[ \t]*\n[ \t]*\n+/g, eol + eol);
-    const expected = Object.assign ({}, obj);
-    for (const k of drop) delete expected[k];
-    try
-    {
-        if (JSON.stringify (JSON.parse (out)) !== JSON.stringify (expected))
-        {
-            res.error = 'после удаления ключей значения разошлись -- файл не тронут';
-            return res;
-        }
-    }
-    catch (e)
-    {
-        res.error = 'после удаления ключей JSON не читается: ' + oneLine ((e && e.message) || e, 120);
-        return res;
-    }
-    res.raw = out;
-    res.removed = drop.length;
-    return res;
-}
-
-// Одноразовая миграция старых зашифрованных записей (enc1:): если ключей в config.json уже нет
-// и в рабочих базах нет enc1:, сразу выходим -- старые копии при каждом запуске не открываем.
-function dbLegacyDecryptMigrate ()
-{
-    const res = { rows: 0, files: 0, bad: 0, errors: [], warnings: [], stripped: 0 };
-    const cfg = CONFIG_RAW || {};
-    const keys = [];
-    const addKey = raw =>
-    {
-        const s = String (raw === undefined || raw === null ? '' : raw).trim ();
-        if (!s) return;
-        keys.push (/^[0-9a-fA-F]{64}$/.test (s) ? Buffer.from (s, 'hex') : crypto.scryptSync (s, 'pandamia-db-v1', 32));
-    };
-    addKey (cfg.db_key);
-    addKey (cfg.db_key_pending);
-    if (Array.isArray (cfg.db_key_prev)) for (const k of cfg.db_key_prev) addKey (k);
-    const dec = text =>
-    {
-        for (const key of keys)
-        {
-            try
-            {
-                const all = Buffer.from (String (text).slice (5), 'base64');
-                const d = crypto.createDecipheriv ('aes-256-gcm', key, all.subarray (0, 12));
-                d.setAuthTag (all.subarray (12, 28));
-                return Buffer.concat ([d.update (all.subarray (28)), d.final ()]).toString ('utf8');
-            }
-            catch (e) { }
-        }
-        return null;
-    };
-    let DatabaseSync = null;
-    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { }
-    if (!DatabaseSync) return res;
-    const fs = require ('fs');
-    const hadKey = LEGACY_DB_KEY_NAMES.some (k => Object.prototype.hasOwnProperty.call (cfg, k));
-    if (!hadKey)
-    {
-        let mainEnc = false;
-        for (const srv of dbServerList ())
-        {
-            const file = dbFileOf (srv);
-            if (!fs.existsSync (file)) continue;
-            let db = null;
-            try
-            {
-                db = new DatabaseSync (file, { readOnly: true });
-                mainEnc = db.prepare ('SELECT value FROM keyv').all ().some (r => dbRawStr (r.value).startsWith ('enc1:'));
-            }
-            catch (e) { res.errors.push (srv + '.sqlite: ' + oneLine ((e && e.message) || e, 120)); }
-            finally { try { if (db) db.close (); } catch (e) { } }
-            if (mainEnc) break;
-        }
-        if (!mainEnc) return res;
-    }
-    let hadEnc = false, needKey = false;
-    let files = [];
-    try
-    {
-        files = fs.readdirSync (__dirname)
-            .filter (f => /^\d{17,20}\.(?:sqlite|backup-[^/\\]+\.sqlite|check-[^/\\]+\.sqlite)$/.test (f))
-            .sort ();
-    }
-    catch (e) { res.errors.push ('список файлов базы: ' + oneLine ((e && e.message) || e, 120)); }
-    for (const f of files)
-    {
-        let db = null;
-        try
-        {
-            db = new DatabaseSync (__dirname + '/' + f);
-            const rows = db.prepare ('SELECT key, value FROM keyv').all ();
-            const encRows = [];
-            for (const r of rows)
-            {
-                const raw = dbRawStr (r.value);
-                if (raw.startsWith ('enc1:')) encRows.push ([String (r.key), raw]);
-            }
-            if (!encRows.length) { try { db.close (); } catch (e) { } continue; }
-            hadEnc = true;
-            if (!keys.length) { needKey = true; res.bad += encRows.length; try { db.close (); } catch (e) { } continue; }
-            const todo = [];
-            for (const [k, raw] of encRows)
-            {
-                const text = dec (raw);
-                if (text !== null) todo.push ([k, text]);
-            }
-            if (todo.length !== encRows.length)
-            {
-                // файл не трогаю: если часть записей не открылась, старые ключи ещё нужны
-                res.bad += encRows.length - todo.length;
-                try { db.close (); } catch (e) { }
-                continue;
-            }
-            try
-            {
-                db.exec ('BEGIN IMMEDIATE');
-                const upd = db.prepare ('UPDATE keyv SET value = ? WHERE key = ?');
-                for (const [k, v] of todo) upd.run (v, k);
-                db.exec ('COMMIT');
-            }
-            catch (e)
-            {
-                try { db.exec ('ROLLBACK'); } catch (e2) { }
-                throw e;
-            }
-            res.rows += todo.length;
-            res.files++;
-            try { db.exec ('VACUUM'); }
-            catch (e) { res.warnings.push (f + ': сжатие не вышло: ' + oneLine ((e && e.message) || e, 120)); }
-            try { db.close (); } catch (e) { }
-        }
-        catch (e)
-        {
-            res.errors.push (f + ': ' + oneLine ((e && e.message) || e, 120));
-            try { if (db) db.close (); } catch (e2) { }
-        }
-    }
-    if (!needKey && !res.bad && !res.errors.length && (hadEnc || hadKey))
-    {
-        try
-        {
-            const file = __dirname + '/config.json';
-            const src = fs.readFileSync (file, 'utf8');
-            const cut = configRemoveTopKeys (src, LEGACY_DB_KEY_NAMES);
-            if (cut.error) res.errors.push ('config.json: ' + cut.error);
-            else if (cut.removed)
-            {
-                fs.writeFileSync (file + '.tmp', cut.raw, 'utf8');
-                fs.renameSync (file + '.tmp', file);
-                res.stripped = cut.removed;
-            }
-        }
-        catch (e) { res.errors.push ('config.json: ' + oneLine ((e && e.message) || e, 120)); }
-    }
-    return res;
-}
 
 function dbPeekValue (_rows, _name)   // одна запись из чужой базы: только чтение (консольный разбор)
 {
@@ -1810,16 +1615,33 @@ const HELP_TEXT =
     '`/welcome` -- посмотреть приветствие; `/mydata` -- что бот хранит о тебе и как удалить.\n' +
     'Остальные команды и подсказки -- в меню `/` в Discord.\n' +
     '\n' +
-    'Не работает или непонятно -- напиши администрации сервера.';
+    'Не работает, непонятно или бот выключен -- напиши ';
 
-function helpEmbed ()
+// Контакты в справке: владелец хостинга (OWNER) и владелец сервера (owner_server).
+// Каждый показывается, только если заполнен и не скрыт ключом show_owner_*.
+function contactsText (server)
 {
-    return { color: 0x00CCFF, title: '🐼 PANDAMIA Bot: инструкция', description: HELP_TEXT };
+    const s = SERVERS[server] || {};
+    const list = [];
+    const hoster = (s.show_owner_hoster === false) ? '' : OWNER_HOSTER;
+    const owner = (s.show_owner_server === false)
+        ? ''
+        : (/^\d{17,20}$/.test (String (s.owner_server || '')) ? String (s.owner_server) : '');
+    if (hoster) list.push (u (hoster) + ' (хостинг бота)');
+    if (owner && owner !== hoster) list.push (u (owner) + ' (владелец сервера)');
+    return list.length ? list.join (', ') : 'администрации сервера';
 }
 
-async function sendHelpDm (user)
+function helpText (server) { return HELP_TEXT + contactsText (server) + '.'; }
+
+function helpEmbed (server)
 {
-    await sendFit (user, { embeds: [helpEmbed ()] });
+    return { color: 0x00CCFF, title: '🐼 PANDAMIA Bot: инструкция', description: helpText (server) };
+}
+
+async function sendHelpDm (user, server)
+{
+    await sendFit (user, { embeds: [helpEmbed (server)] });
     return 1;
 }
 
@@ -2831,19 +2653,6 @@ function startupSummaryBanner (phase)
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
 if (BOT_RUN) startupSummaryBanner ('start');
 if (!CLI_SELFTEST) dbStartupGuard ();
-if (BOT_RUN)      // v2.270: одноразовая расшифровка старых записей и сжатие баз (шифрование удалено)
-{
-    const _mig = dbLegacyDecryptMigrate ();
-    if (_mig.rows) console.log ('[' + (d()) + '] [db] снято шифрование: расшифровано ' + _mig.rows + ' ' +
-        plural (_mig.rows, 'запись', 'записи', 'записей') + ' в ' + _mig.files + ' ' +
-        plural (_mig.files, 'файле', 'файлах', 'файлах') + ' базы, сжаты (VACUUM)');
-    if (_mig.stripped) console.log ('[' + (d()) + '] [db] ключи шифрования убраны из config.json (' + _mig.stripped + ' ' +
-        plural (_mig.stripped, 'пункт', 'пункта', 'пунктов') + ') -- база теперь хранится открытым текстом');
-    for (const _w of _mig.warnings) console.error ('[' + (d()) + '] [db] ' + _w);
-    if (_mig.bad) console.error ('[' + (d()) + '] [db] ВНИМАНИЕ: старых зашифрованных записей не открылось: ' + _mig.bad +
-        ' -- проверь db_key в config.json (записи не потеряны, но пока не читаются)');
-    for (const _e of _mig.errors) console.error ('[' + (d()) + '] [db] перенос старой базы: ' + _e);
-}
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbServerListOn ())
     {
@@ -3459,7 +3268,7 @@ client.on
             await client.users.fetch (uid)
             .then
             (
-                user => sendHelpDm (user)
+                user => sendHelpDm (user, Object.keys (SERVERS)[0])
             )
             .then (() => console.log ('[' + (d()) + '] [bot] стартовая ЛС отправлена ' + uid))
             .catch (e => console.error ('[' + (d()) + '] [bot] стартовая ЛС не ушла ' + uid + ': ' + e.message));
@@ -3635,7 +3444,7 @@ client.on ('messageCreate', async message =>
 
         if (isCmd (message.content, 'help'))
         {
-            sendHelpDm (message.author)
+            sendHelpDm (message.author, message.guild ? message.guild.id : null)
             .then (() => console.log ('[' + (d()) + '] [dm] help -> ' + (message.member ? uuu (message.member) : message.author.username) + ' -- отправлено'))
             .catch (e => console.error
             (
@@ -10915,18 +10724,6 @@ async function runSelfTest ()
                         JSON.parse (doneTiny.raw).ID === '42' && JSON.parse (doneTiny.raw).Z === 5);
                     const doneSame = configCommentsApply (doneTiny.raw, exTinyRaw);
                     selfCheck ('config: когда файл уже как эталон -- не трогаем', doneSame.changed === false);
-                    const rawKeys = '{\n  "TOKEN": "tok",\n  "db_key": "aaaa",\n  "db_key_comment": "старый ключ",\n  "db_key_prev": [\n    "bbbb",\n    "cccc"\n  ],\n  "MUSIC": {\n    "proxy": ""\n  },\n  "db_key_pending": "dddd"\n}\n';
-                    const cutKeys = configRemoveTopKeys (rawKeys, LEGACY_DB_KEY_NAMES);
-                    let cutObj = null;
-                    try { cutObj = JSON.parse (cutKeys.raw); } catch (e) { cutObj = null; }
-                    selfCheck ('миграция: ключи и многострочный массив ключей убираются, остальное цело',
-                        !cutKeys.error && cutKeys.removed === 4 && cutObj && cutObj.TOKEN === 'tok' &&
-                        cutObj.MUSIC && cutObj.MUSIC.proxy === '' && !('db_key' in cutObj) &&
-                        !('db_key_prev' in cutObj) && !('db_key_pending' in cutObj) &&
-                        cutKeys.raw.indexOf ('db_key') < 0);
-                    const badKeys = configRemoveTopKeys ('{ "db_key": ', LEGACY_DB_KEY_NAMES);
-                    selfCheck ('миграция: битый config.json не трогаем',
-                        !!badKeys.error && badKeys.removed === 0 && badKeys.raw === '{ "db_key": ');
                 }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
@@ -22777,7 +22574,9 @@ function isUrl (s)
     return /^https?:\/\//i.test (s);
 }
 
-// /health виден только владельцу (права команды ставятся отдельно в registerMusicCommands).
+// /health: запускать может только владелец (проверка в musicHealthCommand). В списке команд
+// Discord прячет её от всех, кроме администраторов сервера: личные права команд бот ставить не может
+// (Discord отвечает «Bots cannot use this endpoint»).
 const healthCommand = new SlashCommandBuilder ()
     .setName ('health')
     .setDescription ('Здорова ли связь: обрывы голоса и сети и каким путём сейчас идёт звук (только владелец)')
@@ -23043,24 +22842,11 @@ async function registerMusicCommands ()
         try
         {
             const body = OWNER_HOSTER ? musicCommands : musicCommands.filter (c => c.name !== 'health');
-            const put = await rest.put
+            await rest.put
             (
                 Routes.applicationGuildCommands (appId, server),
                 { body: body }
             );
-            if (OWNER_HOSTER)
-            {
-                const hc = Array.isArray (put) ? put.find (c => c.name === 'health') : null;
-                if (hc)
-                    await rest.put
-                    (
-                        Routes.applicationCommandPermissions (appId, server, hc.id),
-                        { body: { permissions: [
-                            { id: server, type: 1, permission: false },
-                            { id: OWNER_HOSTER, type: 2, permission: true },
-                        ] } }
-                    ).catch (e => console.error ('[music] не смог скрыть /health @ ' + server + ': ' + e.message));
-            }
             console.log ('[' + (d()) + '] [music] команды зарегистрированы (слэш + «Переслать в общий» на сообщении) @ ' + SERVERS[server].name);
         }
         catch (e)
@@ -24002,7 +23788,7 @@ client.on ('interactionCreate', async (interaction) =>
     );
     if (name === 'help')
     {
-        return interaction.reply ({ embeds: [helpEmbed ()], flags: MessageFlags.Ephemeral });
+        return interaction.reply ({ embeds: [helpEmbed (interaction.guildId)], flags: MessageFlags.Ephemeral });
     }
     if (name === 'bans')
     {
