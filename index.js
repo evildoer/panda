@@ -4751,12 +4751,16 @@ function logTo (channelId)
     };
 }
 
-function appealLog (server, state)
+// v2.284: запись в журнал сервера -- просто факт: человек зашёл в общий канал, с него снят мут и/или деф
+// (раньше писали «поступила жалоба», и было непонятно, кому и на кого эта жалоба).
+function appealLog (server, state, what)
 {
+    const kinds = Array.isArray (what) ? what : (what ? [what] : []);
+    const done = kinds.join (' и ');
     let log_channel = SERVERS[server].log_channel || '';
     if (log_channel)
     {
-        let log_text = 'На ' + `${state.member}` + ' поступила 🚫 **жалоба** в канале ' + code (cc (state.channel)) + ' 🆘';
+        let log_text = `${state.member}` + ' зашёл в общий канал ' + code (cc (state.channel)) + ' 🆘 — снято: **' + done + '**';
         logTo (log_channel).send
         (
             {
@@ -4780,7 +4784,7 @@ function appealLog (server, state)
             }
         );
     }
-    console.log ('[' + (d()) + '] [voice] ' + uuu (state.member) + ' подал апелляцию в канале «' + state.channel.name + '»');
+    console.log ('[' + (d()) + '] [voice] ' + uuu (state.member) + ' зашёл в общий канал «' + state.channel.name + '» — снято: ' + done);
 }
 
 function logAction (guild, action, targetId, text)
@@ -5399,17 +5403,25 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
                     oldState.serverDeaf = newState.serverDeaf;
                 if (newState.channel.id === channel_common)
                 {
-                    if (newState.serverMute)
+                    // v2.284: общий канал снимает серверные мут и глухоту и пишет об этом в журнал сервера
+                    // одной строкой: «зашёл в общий канал — снято: мут и деф». Но если в самом общем канале
+                    // у человека есть личный запрет (Speak/Connect), этот запрет сильнее: такой флаг не
+                    // трогаем, а если запрет есть хоть на один вид, дальше (ниже) решает общий слой комнат.
+                    const _cmnSpeak = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Speak);
+                    const _cmnConnect = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Connect);
+                    const _appeal = [];
+                    if (!_cmnSpeak && newState.serverMute)
                     {
                         voiceEditQuiet (newState.setMute (false), 'общий канал, снятие мута');
-                        appealLog (server, newState);
+                        _appeal.push ('мут');
                     }
-                    if (newState.serverDeaf)
+                    if (!_cmnConnect && newState.serverDeaf)
                     {
                         voiceEditQuiet (newState.setDeaf (false), 'общий канал, снятие глухоты');
-                        console.log ('[' + (d()) + '] [voice] общий канал: снят деф с ' + uuu (newState.member));
+                        _appeal.push ('деф');
                     }
-                    return;
+                    if (_appeal.length) appealLog (server, newState, _appeal);
+                    if (!_cmnSpeak && !_cmnConnect) return;
                 }
                 // v2.172: все четыре случая «мут/деф поменяли в списке участников» идут в единый слой -- раньше
                 // каждый был написан своими словами и своими записями, и они расходились с остальными дорожками.
