@@ -88,6 +88,92 @@ function earlyConfigCrash (e)
     catch (e2) {}
     process.exit (2);
 }
+// v2.285: проверка config.json до запуска -- `node . config --check`. Читает файл как текст и разбирает
+// JSON; при ошибке показывает строку, столбец, само место и подсказку. Одна пропущенная запятая в
+// config.json роняет бот на старте (см. earlyConfigCrash), а эта команда говорит, что поправить.
+function configJsonReadIssue ()
+{
+    const _fs = require ('fs');
+    const _path = require ('path');
+    const full = _path.join (__dirname, 'config.json');
+    let raw = '';
+    try { raw = _fs.readFileSync (full, 'utf8'); }
+    catch (e)
+    {
+        return { ok: false, missing: !_fs.existsSync (full),
+            reason: 'файл не читается (' + String ((e && e.message) || e) + ')' };
+    }
+    try { JSON.parse (raw); }
+    catch (e)
+    {
+        const reason = String ((e && e.message) || e);
+        const text = raw.replace (/^\uFEFF/, '');
+        let pos = -1;
+        let m = /position\s+(\d+)/i.exec (reason);
+        if (m) pos = Number (m[1]);
+        if (!(pos >= 0) || pos > text.length)
+        {
+            m = /line\s+(\d+)\s+column\s+(\d+)/i.exec (reason);
+            if (m)
+            {
+                const lineNo = Number (m[1]), colNo = Number (m[2]);
+                const arr = text.split ('\n');
+                let p = 0;
+                for (let i = 0; i < lineNo - 1 && i < arr.length; i++) p += arr[i].length + 1;
+                pos = Math.min (text.length, p + Math.max (0, colNo - 1));
+            }
+        }
+        if (pos < 0) pos = 0;
+        const before = text.slice (0, pos);
+        const lineStart = before.lastIndexOf ('\n') + 1;
+        return {
+            ok: false, missing: false, reason,
+            line: before.split ('\n').length,
+            col: pos - lineStart + 1,
+            textLines: text.split ('\n'),
+        };
+    }
+    return { ok: true, lines: raw.split ('\n').length, bytes: Buffer.byteLength (raw, 'utf8') };
+}
+function configJsonProblemLines (issue)
+{
+    if (issue.missing)
+        return [
+            '[config] config.json не найден -- это первая настройка.',
+            '[config] Скопируй config.minimal.json в config.json и впиши TOKEN и id сервера:',
+            '[config] в папке бота: copy config.minimal.json config.json',
+        ];
+    const out = [];
+    out.push ('[config] config.json не разобран JSON: ' + issue.reason);
+    if (issue.line)
+    {
+        const num = String (issue.line);
+        const pad = ' '.repeat (num.length);
+        const all = issue.textLines || [];
+        out.push ('[config]   место ошибки -- строка ' + issue.line + ', столбец ' + issue.col + ':');
+        for (let i = Math.max (0, issue.line - 2); i <= Math.min (all.length - 1, issue.line); i++)
+        {
+            const ln = String (i + 1);
+            const s = all[i].replace (/\t/g, ' ');
+            out.push ('[config]   ' + ln.padStart (num.length) + ' | ' + s);
+            if (i + 1 === issue.line)
+                out.push ('[config]   ' + pad + ' | ' + ' '.repeat (Math.max (0, issue.col - 1)) + '^');
+        }
+    }
+    out.push ('[config] Обычно рядом с этим местом лишняя или потерянная запятая либо кавычка.');
+    out.push ('[config] Сравни этот кусок с config.example.json: там те же ключи с подсказками. Файл не изменён.');
+    return out;
+}
+(function configCheckEarly ()
+{
+    const args = process.argv.slice (2).map (a => String (a).toLowerCase ());
+    if (!args.includes ('config') || !args.includes ('--check')) return;
+    const issue = configJsonReadIssue ();
+    if (issue.ok) return;
+    const txt = configJsonProblemLines (issue).join ('\n') + '\n';
+    try { require ('fs').writeSync (1, txt); } catch (e) { console.log (txt); }
+    process.exit (1);
+}) ();
 let CONFIG_RAW = null;
 try { CONFIG_RAW = require ('./config.json'); }
 catch (e) { earlyConfigCrash (e); }
@@ -800,6 +886,7 @@ const CONSOLE_HELP =
     ['node . net',                'разбор сети: сколько знаем имён и адресов, кто отвечает, что подписано, что давно'],
     ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца, config.json'],
     ['node . config',             'чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона (значения не меняются; бот не запускается)'],
+    ['node . config --check',     'проверить config.json до запуска: синтаксис (строка и столбец ошибки), значения и шаблоны; файл не меняет, бота не запускает'],
     ['node . files',              'что за каждый файл в папке и что можно удалять'],
     ['node . cache [--clear]',    'кэш музыки: что скачано, сколько занимает, чего ещё не хватает в запасе по очереди, что удалять (--clear -- стереть всё)'],
     ['node . cookies [--save [бр]]', 'cookie для YouTube: что задано и принял ли их YouTube (--save -- собрать файл из браузера: firefox, helium, chrome, edge...)'],
@@ -1501,6 +1588,7 @@ function filesCli ()
     console.log ('  node . privacy                -- пересобрать PRIVACY.md из шаблона (имена спросит у Discord)');
     console.log ('  node . privacy --offline      -- то же, но без обращения к сети');
     console.log ('  node . config                 -- чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона');
+    console.log ('  node . config --check         -- проверить config.json до запуска (синтаксис, строка и столбец ошибки, значения); файл не меняется');
     console.log ('  node . files                  -- этот отчёт');
     console.log ('  node . cache                  -- кэш музыки: что скачано, сколько занимает и чего ещё не хватает в запасе');
     console.log ('  node . cache --clear          -- стереть кэш целиком (бот скачает заново)');
@@ -1922,7 +2010,17 @@ client.on ('invalidated', () =>
 });
 client.on ('error', e =>
 {
-    console.error ('[' + gwWhen (Date.now ()) + '] [gw] ошибка клиента: ' + oneLine ((e && e.message) || e));
+    // v2.285: показываю место в коде -- такие ошибки приходят из асинхронных обработчиков событий
+    // (discord.js ловит их сам), и без места в логе было не понять, какой обработчик виноват.
+    let where = '';
+    try
+    {
+        const st = String ((e && e.stack) || '').split ('\n');
+        for (let i = 1; i < st.length; i++)
+            if (/index\.js:\d+/.test (st[i])) { where = ' -- ' + st[i].trim ().replace (/^at\s+/, ''); break; }
+    }
+    catch (e2) { }
+    console.error ('[' + gwWhen (Date.now ()) + '] [gw] ошибка клиента: ' + oneLine ((e && e.message) || e) + where);
 });
 
 // v2.186 -- «тихая» ошибка сокета не должна ронять бота. ws выбрасывает 'error' обычным emit: если в этот
@@ -4724,28 +4822,118 @@ function whoText (who)
     return (isBot ? 'бот' : who) + ' ';
 }
 
+// v2.285: запись в журнал сервера при сбое связи не теряется. Если ошибка временная (сеть, обрыв,
+// таймаут, 429 или 5xx), бот пробует ещё раз через 2 с прямо в вызове, а если связь лежит дольше --
+// кладёт запись в очередь и повторяет в фоне (15, 30, 60 и 120 с). Итог -- в логе.
+const LOG_RETRY_DELAYS_MS = [2000];
+const LOG_BG_RETRY_MS = [15000, 30000, 60000, 120000];
+const LOG_BG_MAX = 40;
+const $logBgQueue = [];
+let $logBgTimer = null, $logBgBusy = false;
+function logRetryable (e)
+{
+    if (!e) return false;
+    const st = Number (e.status || (e.rawError && e.rawError.status) || 0);
+    if (st === 429 || st >= 500) return true;
+    if (st >= 400) return false;
+    const msg = String (e.message || e);
+    if (/rate limit|too many requests/i.test (msg)) return true;
+    return /Connect Timeout|timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket|aborted|fetch failed|handshake|TLS/i.test (msg);
+}
+function logWait (ms)
+{
+    return new Promise (res => { const t = setTimeout (res, ms); if (t.unref) t.unref (); });
+}
+async function logSendOnce (channelId, payload)
+{
+    let ch = client.channels.cache.get (channelId);
+    if (!ch) ch = await client.channels.fetch (channelId);
+    if (!ch || typeof ch.send !== 'function')
+    {
+        const err = new Error ('канал журнала ' + channelId + ' недоступен');
+        err.logNoChannel = true;
+        throw err;
+    }
+    await sendFit (ch, payload);
+}
+function logBgSchedule ()
+{
+    if ($logBgBusy || $logBgTimer || !$logBgQueue.length) return;
+    const head = $logBgQueue[0];
+    const ms = LOG_BG_RETRY_MS[Math.min (head.tries, LOG_BG_RETRY_MS.length - 1)];
+    $logBgTimer = setTimeout (logBgRun, ms);
+    if ($logBgTimer.unref) $logBgTimer.unref ();
+}
+function logBgPush (channelId, payload)
+{
+    if ($logBgQueue.length >= LOG_BG_MAX)
+    {
+        console.error ('[log] отложенных записей уже ' + $logBgQueue.length + ' -- новую не беру (журнал ' + channelId + ')');
+        return false;
+    }
+    $logBgQueue.push ({ channelId, payload, tries: 0 });
+    logBgSchedule ();
+    return true;
+}
+async function logBgRun ()
+{
+    $logBgTimer = null;
+    if ($logBgBusy || !$logBgQueue.length) return;
+    $logBgBusy = true;
+    const item = $logBgQueue[0];
+    try
+    {
+        await logSendOnce (item.channelId, item.payload);
+        $logBgQueue.shift ();
+        console.log ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' дошла (попыток в фоне: ' + (item.tries + 1) + ')');
+    }
+    catch (e)
+    {
+        const why = oneLine ((e && e.message) || e);
+        item.tries++;
+        const noCh = !!(e && e.logNoChannel);
+        if (noCh || !logRetryable (e) || item.tries >= LOG_BG_RETRY_MS.length)
+        {
+            $logBgQueue.shift ();
+            console.error ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' не дошла (' +
+                (noCh ? why : 'попыток ' + item.tries + ', причина: ' + why) + ') -- пропущена');
+        }
+    }
+    finally
+    {
+        $logBgBusy = false;
+        logBgSchedule ();
+    }
+}
 function logTo (channelId)
 {
     return {
         send: async (payload) =>
         {
             if (!channelId) return false;
-            try
+            for (let i = 0; ; i++)
             {
-                let ch = client.channels.cache.get (channelId);
-                if (!ch) ch = await client.channels.fetch (channelId);
-                if (!ch || typeof ch.send !== 'function')
+                try { await logSendOnce (channelId, payload); return true; }
+                catch (e)
                 {
-                    console.error ('[log] канал журнала ' + channelId + ' недоступен -- запись пропущена');
-                    return false;
+                    const why = oneLine ((e && e.message) || e);
+                    if (e && e.logNoChannel)
+                    {
+                        console.error ('[log] ' + why + ' -- запись пропущена');
+                        return false;
+                    }
+                    const retry = logRetryable (e);
+                    const next = retry ? LOG_RETRY_DELAYS_MS[i] : undefined;
+                    if (next === undefined)
+                    {
+                        if (retry && logBgPush (channelId, payload))
+                            console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
+                        else
+                            console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
+                        return false;
+                    }
+                    await logWait (next);
                 }
-                await sendFit (ch, payload);
-                return true;
-            }
-            catch (e)
-            {
-                console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + e.message);
-                return false;
             }
         },
     };
@@ -5361,8 +5549,12 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
         {
             const _oldGuild = client.guilds.cache.get (server);
             const _oldIsLobby = await isLobby (server, oldState.channelId).catch (() => false);
-            const _oldOnLobbyLevel = !!(oldState.channel &&
-                (await lobbyLevels (server, _oldGuild)).levels.has (oldState.channel.parentId || null));
+            // v2.285: parentId беру ДО ожидания: oldState.channel -- это геттер по кэшу, и если канал
+            // удалили, пока шёл запрос к базе, после await он вернёт null (было «reading 'parentId'»).
+            const _oldCh = oldState.channel;
+            const _oldParentId = _oldCh ? (_oldCh.parentId || null) : null;
+            const _oldOnLobbyLevel = !!(_oldCh &&
+                (await lobbyLevels (server, _oldGuild)).levels.has (_oldParentId));
             if (_oldIsLobby || _oldOnLobbyLevel)
                 await personalRoomSweep (server).catch (console.error);
         }
@@ -5396,7 +5588,7 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
             if (_asMember)
             {
                 let owners = await ownersOf (newState.channel);
-                if (!newState.channel.id) return;
+                if (!newState.channel || !newState.channel.id) return;
                 if (oldState.serverMute === null)
                     oldState.serverMute = newState.serverMute;
                 if (oldState.serverDeaf === null)
@@ -15293,9 +15485,52 @@ function cacheCli (args = [])
     return 0;
 }
 
+// v2.285: `node . config --check` -- только проверка, ничего не пишет и не меняет: синтаксис
+// config.json (если он битый -- сюда не доходит, ошибку печатает configCheckEarly), затем значения,
+// лишние ключи и шаблоны. Код 1 -- если есть расхождения с эталоном (tmpl.hard) или JSON не разобран.
+function configCheckCli ()
+{
+    const issue = configJsonReadIssue ();
+    if (!issue.ok)
+    {
+        for (const l of configJsonProblemLines (issue)) console.log (l);
+        return 1;
+    }
+    console.log ('[config] config.json разобран: ошибок синтаксиса нет (строк ' + issue.lines + ', байт ' + issue.bytes + ')');
+    const issues = configSanityIssues ();
+    const drift = configDriftIssues ();
+    const tmpl = configTemplateIssues ();
+    if (!issues.length) console.log ('[config] замечаний [config] нет');
+    else
+    {
+        console.log ('[config] замечания [config] (' + issues.length + '):');
+        for (const i of issues) console.log ('[config]   ' + i);
+    }
+    for (const i of drift) console.log ('[config] ' + i);
+    if (tmpl.hard.length)
+    {
+        console.log ('[config] ШАБЛОНЫ КОНФИГОВ (РАСХОЖДЕНИЕ, ' + tmpl.hard.length + '):');
+        for (const i of tmpl.hard) console.log ('[config]   ' + i);
+    }
+    if (tmpl.soft.length)
+    {
+        console.log ('[config] шаблоны (замечания, ' + tmpl.soft.length + '):');
+        for (const i of tmpl.soft) console.log ('[config]   ' + i);
+    }
+    console.log ('[config] config.json не изменялся (привести к виду эталона: node . config)');
+    if (tmpl.hard.length)
+    {
+        console.log ('[config] итог: есть ошибки (' + tmpl.hard.length + ') -- см. выше');
+        return 1;
+    }
+    console.log ('[config] итог: ошибок нет -- можно запускать бота');
+    return 0;
+}
+
 function configCli ()
 {
     $cliOwnScreen ();
+    if (process.argv.slice (2).some (_a => /^--check$/i.test (String (_a)))) return configCheckCli ();
     const cfgFix = configCommentsSync ();
     const hasTop = _k => Object.prototype.hasOwnProperty.call (CONFIG_RAW || {}, _k);
     const _mus = (CONFIG_RAW && CONFIG_RAW.MUSIC && typeof CONFIG_RAW.MUSIC === 'object') ? CONFIG_RAW.MUSIC : {};
