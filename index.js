@@ -468,6 +468,66 @@ function startupLineVisible (line)   // в тихом запуске в конс
     if (/\[login\] вошёл в Discord/.test (s)) return true;
     return /⚠️|ВНИМАНИЕ|ОШИБКА|СБОЙ|аварий|не смог|не удалось|не получилось|не поднял|не отвечает|не найден|не ушла|НЕ ПОЛУЧЕН|НЕ запущен|ОТКЛЮЧЕН|снято шифрование|расшифровано|\[config\] (замечания|ключей, которых нет|ШАБЛОНЫ|подсказок .* отличается)/.test (s);
 }
+// v2.277 -- ОДНА СВОДКА О НЕДОСТУПНОСТИ DISCORD. Раньше при обрыве связи лог забивали десятки отдельных
+// строк «Connect Timeout Error» из разных мест (список участников, сообщение /queue, журнал, ЛС, ники).
+// Теперь такие строки в лог не идут: они копятся в счётчике. Если запросы к Discord не доходят подряд
+// 1,5 минуты (с перерывами не больше минуты) -- в лог уходит одна понятная строка, а когда связь
+// вернулась -- ещё одна. Итог всегда виден в /health и по команде `panda health` в ЛС.
+const DISCORD_OUTAGE_TELL_MS = 90 * 1000;
+const DISCORD_OUTAGE_GAP_MS = 60 * 1000;
+const DISCORD_TIMEOUT_RE = /Connect Timeout Error|ConnectTimeoutError|UND_ERR_CONNECT_TIMEOUT/;
+const $dcOut = { start: 0, last: 0, n: 0, told: false, timer: null, lastEndAt: 0, lastDurMs: 0, lastN: 0 };
+function discordIsTimeoutLine (line) { return DISCORD_TIMEOUT_RE.test (String (line || '')); }
+function dcDurText (ms)
+{
+    const s = Math.max (0, Math.round ((Number (ms) || 0) / 1000));
+    const m = Math.floor (s / 60), r = s % 60;
+    return m ? m + ' мин' + (r ? ' ' + r + ' с' : '') : r + ' с';
+}
+function discordOutageFinish ()
+{
+    $dcOut.timer = null;
+    if (!$dcOut.start) return;
+    const dur = Math.max (0, $dcOut.last - $dcOut.start), told = $dcOut.told, n = $dcOut.n;
+    $dcOut.start = 0; $dcOut.last = 0; $dcOut.n = 0; $dcOut.told = false;
+    if (!told) return;                              // короткий сбой: молчим, это шум сети
+    $dcOut.lastEndAt = Date.now ();
+    $dcOut.lastDurMs = dur;
+    $dcOut.lastN = n;
+    console.error ('[' + d () + '] [discord] Discord снова отвечает: запросы не доходили ' + dcDurText (dur) +
+        ' (повторов ' + n + ') -- работаю дальше');
+}
+function discordTimeoutNote ()
+{
+    const now = Date.now ();
+    if (!$dcOut.start) $dcOut.start = now;
+    $dcOut.last = now;
+    $dcOut.n++;
+    if ($dcOut.timer) { clearTimeout ($dcOut.timer); $dcOut.timer = null; }
+    $dcOut.timer = setTimeout (discordOutageFinish, DISCORD_OUTAGE_GAP_MS);
+    if ($dcOut.timer && $dcOut.timer.unref) $dcOut.timer.unref ();
+    if (!$dcOut.told && (now - $dcOut.start) >= DISCORD_OUTAGE_TELL_MS)
+    {
+        $dcOut.told = true;
+        console.error ('[' + d () + '] [discord] Discord не отвечает уже ' + dcDurText (now - $dcOut.start) +
+            ': запросы падают по таймауту соединения (повторов ' + $dcOut.n + ') -- жду и повторяю сам; ' +
+            'музыка, очередь и база целы');
+    }
+}
+function discordOutageLine ()
+{
+    if ($dcOut.start)
+        return $dcOut.told
+            ? 'Discord не отвечает уже ' + dcDurText (Date.now () - $dcOut.start) +
+              ' (запросы падают по таймауту соединения, повторов ' + $dcOut.n + ') -- жду и повторяю сам'
+            : 'Discord: запросы сейчас не доходят (' + dcDurText (Date.now () - $dcOut.start) +
+              ', повторов ' + $dcOut.n + ') -- это ещё шум сети, жду';
+    if ($dcOut.lastEndAt && (Date.now () - $dcOut.lastEndAt) < 24 * 60 * 60 * 1000)
+        return 'Discord: последняя недоступность ' + fmtAgo (Date.now () - $dcOut.lastEndAt) + ' назад, длилась ' +
+            dcDurText ($dcOut.lastDurMs) + ' (повторов ' + $dcOut.lastN + ')';
+    return '';
+}
+
 if (BOT_RUN)
 {
     const _safe = consoleByteSafe ();
@@ -478,6 +538,7 @@ if (BOT_RUN)
     const _mirror = (syncSink, asyncSink, isErr) => (...args) =>
     {
         const line = logWithServerTag (utilMod.format (...args));
+        if (discordIsTimeoutLine (line)) { discordTimeoutNote (); return; }
         logFileWrite (line);
         if (!isErr && STARTUP_QUIET && $startupQuietOn && !startupLineVisible (line))
         {
@@ -1014,6 +1075,10 @@ function dbDumpFmt (_ns, _key, _value)
     return _head + ' -- ' + clipText (JSON.stringify (_value), 300);
 }
 
+// v2.277 -- общая сетевая книга живёт в отдельном файле net.sqlite (не в базе сервера).
+// Имя объявлено здесь, потому что `node . dump` и `node . net` работают до остальных объявлений.
+const NET_DB = 'net';
+
 function dbDumpCli ()
 {
     $cliOwnScreen ();
@@ -1034,12 +1099,14 @@ function dbDumpCli ()
         console.log ('[dump] в config.json нет ни одного id сервера');
         return;
     }
+    if (_fs.existsSync (dbFileOf (NET_DB))) _servers.push (NET_DB);
     for (const _srv of _servers)
     {
-        const _file = __dirname + '/' + _srv + '.sqlite';
+        const _file = dbFileOf (_srv);
         console.log ('');
-        console.log ('[dump] === сервер ' + _srv +
-            ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '') + ' ===');
+        console.log ('[dump] === ' + (_srv === NET_DB
+            ? 'общая сетевая книга (net.sqlite)'
+            : 'сервер ' + _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '')) + ' ===');
         if (!_fs.existsSync (_file))
         {
             console.log ('[dump] файла базы нет: ' + _file);
@@ -1128,16 +1195,19 @@ function netCli ()       // разбор собранного: что знаем
         console.log ('[net] в config.json нет ни одного id сервера');
         return;
     }
-    for (const _srv of _servers)
     {
-        const _file = __dirname + '/' + _srv + '.sqlite';
+        // v2.277: сетевая книга переехала в отдельный файл net.sqlite; старая раскладка (в базе первого
+        // сервера) тоже читается -- пока бот ни разу не запускался на новой версии.
+        const _netFile = dbFileOf (NET_DB);
+        const _file = _fs.existsSync (_netFile) ? _netFile : dbFileOf (_servers[0]);
         console.log ('');
-        console.log ('[net] === что бот знает о сети (сервер ' + _srv +
-            ((SERVERS[_srv] || {}).name ? ', «' + SERVERS[_srv].name + '»' : '') + ') ===');
+        console.log ('[net] === что бот знает о сети (файл ' + _file.replace (/^.*[\\/]/, '') +
+            (_file === _netFile ? ', общая сетевая книга' : ', старая раскладка: база первого сервера') + ') ===');
         if (!_fs.existsSync (_file))
         {
             console.log ('[net] файла базы нет: ' + _file);
-            continue;
+            console.log ('[net] сырые записи целиком -- `node . dump`; живое состояние -- в логе при запуске.');
+            return;
         }
         let _db = null, _rows = [];
         try
@@ -1316,6 +1386,7 @@ function filesCli ()
         if (/^node\.(cmd|exe|bat)$/i.test (_name)) return ['«шим»/портативный Node: благодаря ему привычное `node .` запускает бота', 'НЕТ -- сломается запуск'];
         if (/^console\.bat$/i.test (_name)) return ['личная мелочь владельца (в git не попадает)', 'можно, если не нужна'];
         if (_name === '.gitignore' || _name === '.gitattributes') return ['что не попадает в git (токены, базы, точки)', 'НЕТ'];
+        if (_name === 'net.sqlite') return ['общая сетевая книга: имена и адреса, часы замеров, память о маршрутах, журнал обрывов связи (не про один сервер)', 'НЕТ'];
         if (/^\d{17,20}\.sqlite$/i.test (_name)) return ['ВСЕ ДАННЫЕ БОТА: роли для возврата, история наказаний, таймауты, очередь музыки', 'НЕТ'];
         if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами по backup_keep)'];
         if (/\.broken\.sqlite$/i.test (_name)) return ['побитая база, отложенная командой restore', 'можно, когда убедишься, что не нужна'];
@@ -2103,6 +2174,18 @@ function dbServerList ()   { return Object.keys (SERVERS).filter (_k => /^\d{17,
 function serverOn (_srv) { return !!(SERVERS[_srv] && SERVERS[_srv].allow === true); }
 function flagOn (_srv, _key) { return !!(SERVERS[_srv] && SERVERS[_srv][_key] === true); }
 function dbServerListOn ()  { return dbServerList ().filter (_k => serverOn (_k)); }
+// v2.277: базы, которые ведёт бот: включённые серверы и общая сетевая книга net.sqlite (если есть хоть один сервер).
+function dbOperListOn ()
+{
+    const _l = dbServerListOn ();
+    if (_l.length) _l.push (NET_DB);
+    return _l;
+}
+function dbOperName (_srv)
+{
+    if (_srv === NET_DB) return 'net (сетевая книга)';
+    return _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
+}
 
 function dbIntegrity (_file)
 {
@@ -2178,14 +2261,58 @@ function dbCopyAndVerify (_src, _dst, _expectRows)
     }
 }
 
-function dbStartupGuard ()
+// v2.277 -- однократный переезд сетевой книги (netState и dnsbook) из базы первого сервера в net.sqlite.
+// Повторный запуск ничего не находит и ничего не делает. Если перенос не удался, книга остаётся где была.
+function dbNetMigrate ()
 {
     const _f = require ('fs');
+    const _srv = dbServerListOn ()[0];
+    if (!_srv) return false;
+    const _src = dbFileOf (_srv), _dst = dbFileOf (NET_DB);
+    if (!_f.existsSync (_src)) return false;
+    let DatabaseSync = null;
+    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { return false; }
+    let _s = null, _n = null;
+    try
+    {
+        _s = new DatabaseSync (_src);
+        _s.exec ('PRAGMA busy_timeout=15000');
+        let _rows = [];
+        try { _rows = _s.prepare ("SELECT key, value FROM keyv WHERE key LIKE 'netState:%' OR key LIKE 'dnsbook:%'").all (); }
+        catch (e) { return false; }
+        if (!_rows.length) return false;
+        _n = new DatabaseSync (_dst);
+        _n.exec ('PRAGMA busy_timeout=15000');
+        _n.exec ('CREATE TABLE IF NOT EXISTS keyv(key VARCHAR(255) PRIMARY KEY, value TEXT )');
+        const _ins = _n.prepare ('INSERT OR REPLACE INTO keyv (key, value) VALUES (?, ?)');
+        for (const _r of _rows) _ins.run (String (_r.key), _r.value);
+        _s.exec ("DELETE FROM keyv WHERE key LIKE 'netState:%' OR key LIKE 'dnsbook:%'");
+        console.log ('[' + (d()) + '] [db] сетевая книга переехала в отдельный файл net.sqlite: ' + _rows.length +
+            ' ' + plural (_rows.length, 'запись', 'записи', 'записей') + '; из базы сервера ' + _srv + ' они убраны');
+        return true;
+    }
+    catch (e)
+    {
+        console.log ('[' + (d()) + '] [db] переезд сетевой книги в net.sqlite не удался: ' + oneLine ((e && e.message) || e) +
+            ' -- оставляю её в базе сервера, как было');
+        return false;
+    }
+    finally
+    {
+        try { if (_s) _s.close (); } catch (e) { }
+        try { if (_n) _n.close (); } catch (e) { }
+    }
+}
+
+function dbStartupGuard ()
+{
+    dbNetMigrate ();
+    const _f = require ('fs');
     const _good = [], _bad = [];
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
         const _file = dbFileOf (_srv);
-        const _nm = (_srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : ''));
+        const _nm = dbOperName (_srv);
         const _cur = dbIntegrity (_file);
         const _last = dbBackupLatest (_srv);
         const _old = _last ? dbIntegrity (_last.path) : { exists: false, ok: true, rows: 0, why: '' };
@@ -2244,7 +2371,7 @@ function dbBackupCli ()
     let _fail = 0;
     console.log ('[backup] копия базы: <имя>.sqlite -> <имя>.backup-<дата>_<время>.sqlite' +
         (BACKUP_KEEP ? ' (самых свежих держу ' + BACKUP_KEEP + ', самая старая уходит сама; backup_keep)' : ' (старые копии не убираю: backup_keep = 0)'));
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
         const _res = dbBackupMake (_srv);
         if (!_res.ok)
@@ -2358,7 +2485,7 @@ function dbCheckpointCli (_label)
 {
     $cliOwnScreen ();
     let _fail = 0;
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
         const _r = dbCheckpointMake (_srv, _label);
         if (!_r.ok) { console.log ('[checkpoint] ' + _srv + ': ' + _r.why); _fail++; continue; }
@@ -2380,9 +2507,9 @@ function dbBackupsCli ()
           (_i.ok ? '' : ' -- НЕ ЧИТАЕТСЯ (' + _i.why + ')')
         : 'нет');
     const _lbl = (_srv, _name) => dbTail (_name).replace (_srv + '.check-', '').replace (_srv + '.backup-', '');
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
-        const _nm = _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
+        const _nm = dbOperName (_srv);
         console.log ('[backups] ' + _nm + ':');
         const _file = dbFileOf (_srv);
         console.log (_line ('база сейчас', _file, dbIntegrity (_file)));
@@ -2414,7 +2541,7 @@ function dbRestoreCli (_sel)
     const _f = require ('fs');
     const _want = String (_sel === undefined || _sel === null ? '' : _sel).trim ();
     let _fail = 0;
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
         const _file = dbFileOf (_srv), _broken = dbBrokenOf (_srv);
         const _latest = dbBackupLatest (_srv);
@@ -2535,9 +2662,9 @@ function dbCompactCli ()
     console.log ('[compact] порядок: проверка целостности -> копия базы с датой -> сжатие -> снова целостность и сверка числа записей.');
     console.log ('[compact] без копии не сжимаю; копия остаётся на месте -- если что, `node . restore`.');
     const _f = require ('fs');
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
-        const _nm = _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
+        const _nm = dbOperName (_srv);
         const _file = dbFileOf (_srv);
         const _before = dbIntegrity (_file);
         if (!_before.exists) { console.log ('[compact] ' + _nm + ': базы ещё нет -- сжимать нечего'); continue; }
@@ -2671,8 +2798,9 @@ function startupSummaryBanner (phase)
 if (BOT_RUN) startupSummaryBanner ('start');
 if (!CLI_SELFTEST) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
+        if (_srv === NET_DB && !require ('fs').existsSync (dbFileOf (_srv))) continue;   // сетевой книги ещё нет -- создастся при первой записи
         const _r = dbWalEnable (dbFileOf (_srv));
         if (!_r.ok) console.log ('[' + (d()) + '] [db] WAL не включил (' + _srv + '): ' + _r.why + ' -- работаю на обычном журнале');
     }
@@ -2694,10 +2822,10 @@ function dbBackupTick ()
     if (BACKUP_EVERY_MINUTES > 0 && _gapMs > BACKUP_EVERY_MINUTES * 60 * 1000 * 1.5)
         console.log ('[' + (d()) + '] [backup] прошлый проход был ' + fmtAgo (_gapMs) +
             ' назад, а расписание -- каждые ' + BACKUP_EVERY_MINUTES + ' мин: делаю копию сейчас');
-    for (const _srv of dbServerListOn ())
+    for (const _srv of dbOperListOn ())
     {
         srvEnter (_srv);
-        const _name = _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
+        const _name = dbOperName (_srv);
         const _res = dbBackupMake (_srv);
         if (!_res.ok)
         {
@@ -2731,7 +2859,7 @@ const { KeyvSqlite } = require ('@keyv/sqlite');
 
 function dbMake (_server, _namespace)
 {
-    if (!serverOn (_server))
+    if (_server !== NET_DB && !serverOn (_server))
         return new Keyv ({ namespace: _namespace, serialize: dbSerialize, deserialize: dbDeserialize });
     const kv = new Keyv
     (
@@ -2756,13 +2884,18 @@ for (let _server in SERVERS)
     $db[_server]['membersBanTimeout'] = dbMake (_server, 'membersBanTimeout');
     $db[_server]['channelsBusy']      = dbMake (_server, 'channelsBusy');
     $db[_server]['musicState']        = dbMake (_server, 'musicState');
-    $db[_server]['netState']          = dbMake (_server, 'netState');
-    $db[_server]['dnsbook']           = dbMake (_server, 'dnsbook');   // своя книга имён и адресов (DNS -- только справочная)
     $db[_server]['memberRoles']       = dbMake (_server, 'memberRoles');
     $db[_server]['banHistory']        = dbMake (_server, 'banHistory');
     $db[_server]['personalRooms']     = dbMake (_server, 'personalRooms'); // личные комнаты, которые создал бот
     $db[_server]['lobbies']           = dbMake (_server, 'lobbies');       // каналы-лобби для личных комнат
 }
+// v2.277: общая сетевая книга -- в отдельном файле net.sqlite (не в базе сервера).
+// Создаю лениво: файл появляется только при первом настоящем обращении к сети, а не от selftest или справки.
+const $dbNetKv = {};
+$db[NET_DB] = {
+    get netState () { return $dbNetKv.netState || ($dbNetKv.netState = dbMake (NET_DB, 'netState')); },
+    get dnsbook () { return $dbNetKv.dnsbook || ($dbNetKv.dnsbook = dbMake (NET_DB, 'dnsbook')); },
+};
 
 async function dbFixAuthorsCli ()
 {
@@ -3495,6 +3628,23 @@ client.on ('messageCreate', async message =>
                     ': ЛС не ушло (' + e.message + ')'
                 )
             );
+        }
+
+        // v2.277: владелец узнаёт состояние связи без привязки к серверу -- текстом в ЛС или на сервере.
+        if (isCmd (message.content, 'health'))
+        {
+            const who = message.member ? uuu (message.member) : message.author.username;
+            if (!isBotOwner (message.author.id))
+            {
+                message.channel.send ({ content: '🚫 `' + PREFIX + 'health` -- личная команда владельца бота.' }).catch (() => {});
+                return;
+            }
+            const gid = (message.guild && message.guild.id && (message.guild.id in SERVERS)) ? message.guild.id : '';
+            console.log ('[' + (d()) + '] [health] ' + who + ' запросил состояние связи' + (gid ? ' на сервере' : ' (ЛС)'));
+            netHealthText (gid ? musicOf (gid) : null, gid || null, message.author.id)
+                .then (hr => sendFit (message.channel, { content: fitMsgText (hr.text, DISCORD_CONTENT_MAX - 10) }))
+                .catch (e => console.error ('[' + (d()) + '] [health] ответ не ушёл: ' + oneLine ((e && e.message) || e, 150)));
+            return;
         }
     }
     if (message.channel.type === ChannelType.GuildText)
@@ -8688,12 +8838,12 @@ if (BOT_RUN)                                             // обход и его
 
 async function netFlagGet (key)                  // мелкие отметки в базе: чтобы перезапуск бота не повторял уже сказанное
 {
-    try { const srv = dbServerList ()[0]; if (srv) return await db (srv, 'netState', key); } catch (e) { }
+    try { return await db (NET_DB, 'netState', key); } catch (e) { }
     return null;
 }
 async function netFlagSet (key, val)
 {
-    try { const srv = dbServerList ()[0]; if (srv) await db (srv, 'netState', key, val); } catch (e) { }
+    try { await db (NET_DB, 'netState', key, val); } catch (e) { }
 }
 
 function dpiEnginePids ()                        // что за winws.exe/winws2.exe сейчас работает (только чтение)
@@ -9439,11 +9589,7 @@ async function ipMemLoad ()
     ipMemLoading = (async () =>
     {
         let val = null, ok = true;
-        try
-        {
-            const srv = dbServerList ()[0];
-            if (srv) val = await db (srv, 'netState', 'ip_map');
-        }
+        try { val = await db (NET_DB, 'netState', 'ip_map'); }
         catch (e)
         {
             ok = false;
@@ -9474,11 +9620,7 @@ async function ipMemSave ()
         }
         return;
     }
-    try
-    {
-        const srv = dbServerList ()[0];
-        if (srv) await db (srv, 'netState', 'ip_map', ipMem);
-    }
+    try { await db (NET_DB, 'netState', 'ip_map', ipMem); }
     catch (e) { }
 }
 
@@ -9531,22 +9673,18 @@ async function ipNamesLoad ()
         let val = null, ok = true;
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv)
+            const one = await db (NET_DB, 'netState', 'ip_names');     // таблица до v2.197: один большой ключ
+            let parts = await netShardsRead (NET_DB, 'netState', 'ip:');
+            if (one && typeof one === 'object' && !Array.isArray (one) && Object.keys (one).length)
             {
-                const one = await db (srv, 'netState', 'ip_names');     // таблица до v2.197: один большой ключ
-                let parts = await netShardsRead (srv, 'netState', 'ip:');
-                if (one && typeof one === 'object' && !Array.isArray (one) && Object.keys (one).length)
-                {
-                    parts = netShardsSplit (one);
-                    for (let i = 0; i < NET_SHARDS; i++)
-                        if (Object.keys (parts[i]).length) await db (srv, 'netState', 'ip:' + i, parts[i]);
-                    await db (srv, 'netState', 'ip_names', null);
-                    console.log ('[' + (d()) + '] [music] обратная таблица разложена по ' + NET_SHARDS + ' кускам: ' +
-                        Object.keys (one).length + ' адресов, прежний ключ удалён');
-                }
-                val = netShardsJoin (parts);
+                parts = netShardsSplit (one);
+                for (let i = 0; i < NET_SHARDS; i++)
+                    if (Object.keys (parts[i]).length) await db (NET_DB, 'netState', 'ip:' + i, parts[i]);
+                await db (NET_DB, 'netState', 'ip_names', null);
+                console.log ('[' + (d()) + '] [music] обратная таблица разложена по ' + NET_SHARDS + ' кускам: ' +
+                    Object.keys (one).length + ' адресов, прежний ключ удалён');
             }
+            val = netShardsJoin (parts);
         }
         catch (e)
         {
@@ -9580,12 +9718,10 @@ const ipNamesSaver = bookSaver
     data: () => ipNames, ready: () => !selfTestOn && ipNamesReady,
     write: async () =>
     {
-        const srv = dbServerList ()[0];
-        if (!srv) return;
         const allNow = ipAllDirty, seq = ipAllDirtySeq;
         const parts = netShardsSplit (ipNames);
         const list = allNow ? parts.map ((_, i) => i) : [...ipDirtyShards];
-        for (const i of list) await db (srv, 'netState', 'ip:' + i, parts[i]);
+        for (const i of list) await db (NET_DB, 'netState', 'ip:' + i, parts[i]);
         if (allNow) { if (ipAllDirtySeq === seq) ipAllDirty = false; }
         else for (const i of list) ipDirtyShards.delete (i);
     },
@@ -9675,26 +9811,22 @@ async function dnsBookLoad ()
         let map = null, st = null, ok = true;
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv)
+            st = await db (NET_DB, 'dnsbook', 'stats');
+            // Книга до v2.197 -- один большой ключ. Читаю его ПЕРВЫМ и удаляю только после того, как
+            // все куски записаны: если процесс упадёт посередине, в следующий раз перенос повторится
+            // с того же источника, а не останется наполовину разложенным.
+            const one = await db (NET_DB, 'dnsbook', 'map');
+            let parts = await netShardsRead (NET_DB, 'dnsbook', 'map:');
+            if (one && typeof one === 'object' && !Array.isArray (one) && Object.keys (one).length)
             {
-                st = await db (srv, 'dnsbook', 'stats');
-                // Книга до v2.197 -- один большой ключ. Читаю его ПЕРВЫМ и удаляю только после того, как
-                // все куски записаны: если процесс упадёт посередине, в следующий раз перенос повторится
-                // с того же источника, а не останется наполовину разложенным.
-                const one = await db (srv, 'dnsbook', 'map');
-                let parts = await netShardsRead (srv, 'dnsbook', 'map:');
-                if (one && typeof one === 'object' && !Array.isArray (one) && Object.keys (one).length)
-                {
-                    parts = netShardsSplit (one);
-                    for (let i = 0; i < NET_SHARDS; i++)
-                        if (Object.keys (parts[i]).length) await db (srv, 'dnsbook', 'map:' + i, parts[i]);
-                    await db (srv, 'dnsbook', 'map', null);
-                    console.log ('[' + (d()) + '] [music] книга адресов разложена по ' + NET_SHARDS + ' кускам: ' +
-                        Object.keys (one).length + ' имён, прежний ключ удалён');
-                }
-                map = netShardsJoin (parts);
+                parts = netShardsSplit (one);
+                for (let i = 0; i < NET_SHARDS; i++)
+                    if (Object.keys (parts[i]).length) await db (NET_DB, 'dnsbook', 'map:' + i, parts[i]);
+                await db (NET_DB, 'dnsbook', 'map', null);
+                console.log ('[' + (d()) + '] [music] книга адресов разложена по ' + NET_SHARDS + ' кускам: ' +
+                    Object.keys (one).length + ' имён, прежний ключ удалён');
             }
+            map = netShardsJoin (parts);
         }
         catch (e)
         {
@@ -9763,15 +9895,13 @@ const dnsBookSaver = bookSaver
     data: () => dnsBook, ready: () => !selfTestOn && dnsBookReady,
     write: async () =>
     {
-        const srv = dbServerList ()[0];
-        if (!srv) return;
         const allNow = dnsAllDirty, seq = dnsAllDirtySeq;
         const parts = netShardsSplit (dnsBook);
         const list = allNow ? parts.map ((_, i) => i) : [...dnsDirtyShards];
-        for (const i of list) await db (srv, 'dnsbook', 'map:' + i, parts[i]);
+        for (const i of list) await db (NET_DB, 'dnsbook', 'map:' + i, parts[i]);
         if (allNow) { if (dnsAllDirtySeq === seq) dnsAllDirty = false; }
         else for (const i of list) dnsDirtyShards.delete (i);
-        await db (srv, 'dnsbook', 'stats', dnsStats || {});
+        await db (NET_DB, 'dnsbook', 'stats', dnsStats || {});
     },
 });
 function dnsChanged (name)      // v2.197: с именем -- пишу только его кусок, без -- всю книгу
@@ -9934,11 +10064,7 @@ async function netHoursLoad ()
     netHoursLoading = (async () =>
     {
         let val = null, ok = true;
-        try
-        {
-            const srv = dbServerList ()[0];
-            if (srv) val = await db (srv, 'netState', 'hours');
-        }
+        try { val = await db (NET_DB, 'netState', 'hours'); }
         catch (e)
         {
             ok = false;
@@ -9962,7 +10088,7 @@ const netHoursSaver = bookSaver
 ({
     tag: 'net', what: 'часы замеров',
     data: () => netHours, ready: () => !selfTestOn && netHoursReady,
-    write: async () => { const srv = dbServerList ()[0]; if (srv) await db (srv, 'netState', 'hours', netHours); },
+    write: async () => { await db (NET_DB, 'netState', 'hours', netHours); },
 });
 const netHoursChanged = netHoursSaver.changed;
 const netHoursSave = netHoursSaver.save;      // на выходе netFlushToDb ждёт именно эту запись
@@ -10765,6 +10891,43 @@ async function runSelfTest ()
                     selfCheck ('сбой: закрытый сокет голоса при замере -- не повод для отчёта',
                         crashIsVoiceClosed (new Error ('Cannot perform IP discovery - socket closed')) === true &&
                         crashIsVoiceClosed (new Error ('что-то другое')) === false);
+                    // v2.277: одна сводка о недоступности Discord и общая сетевая книга в отдельном файле.
+                    selfCheck ('Discord: таймаут соединения узнаётся, сводка -- нет',
+                        discordIsTimeoutLine ('[poll] список участников не пришёл (Connect Timeout Error): сеть') === true &&
+                        discordIsTimeoutLine ('[discord] Discord не отвечает уже 1 мин 30 с') === false);
+                    selfCheck ('Discord: длительность пишется по-человечески',
+                        dcDurText (30000) === '30 с' && dcDurText (90000) === '1 мин 30 с' && dcDurText (120000) === '2 мин');
+                    {
+                        const keep = Object.assign ({}, $dcOut);
+                        try
+                        {
+                            $dcOut.timer = null;
+                            $dcOut.start = Date.now () - 100000; $dcOut.last = Date.now () - 1000;
+                            $dcOut.n = 5; $dcOut.told = true; $dcOut.lastEndAt = 0;
+                            const l1 = discordOutageLine ();
+                            $dcOut.start = 0; $dcOut.told = false;
+                            $dcOut.lastEndAt = Date.now () - 3600000; $dcOut.lastDurMs = 150000; $dcOut.lastN = 7;
+                            const l2 = discordOutageLine ();
+                            selfCheck ('Discord: в /health видно и текущую недоступность, и последнюю',
+                                l1.includes ('не отвечает уже') && l1.includes ('повторов 5') &&
+                                l2.includes ('последняя недоступность') && l2.includes ('2 мин 30 с'), l1 + ' | ' + l2);
+                        }
+                        finally { Object.assign ($dcOut, keep); }
+                    }
+                    {
+                        const OLD = '999999999999999999';
+                        const had = Object.prototype.hasOwnProperty.call (SERVERS, OLD);
+                        const prev = SERVERS[OLD];
+                        SERVERS[OLD] = { name: 'net-test', allow: true };
+                        try
+                        {
+                            selfCheck ('базы: сетевая книга -- отдельный файл net.sqlite',
+                                dbFileOf (NET_DB) === __dirname + '/net.sqlite' &&
+                                dbOperName (NET_DB) === 'net (сетевая книга)' &&
+                                dbOperListOn ().includes (NET_DB) && dbOperListOn ().includes (OLD));
+                        }
+                        finally { if (had) SERVERS[OLD] = prev; else delete SERVERS[OLD]; }
+                    }
                     if (OWNER_HOSTER)
                     {
                         setSrv ({ show_owner_hoster: true, owner_server: [OWNER_HOSTER, idA, OWNER_HOSTER] });
@@ -10893,7 +11056,7 @@ async function netFlushToDb ()
         ]);
         // v2.198: после выхода свежее оставалось в -wal (2 МБ), и копия файла руками была бы неполной.
         // Сливаю журнал в базу -- тогда один .sqlite содержит всё.
-        try { const _srv = dbServerList ()[0]; if (_srv) dbWalCheckpoint (dbFileOf (_srv)); }
+        try { dbWalCheckpoint (dbFileOf (NET_DB)); }
         catch (e) { }
     }
     catch (e) { }
@@ -10935,14 +11098,10 @@ function netGuessArchive (lines)            // переезд, а не удал�
     {
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv)
-            {
-                const old = await db (srv, 'netState', 'guess_log');
-                const list = Array.isArray (old) ? old : [];
-                for (const l of lines) list.push (l);
-                await db (srv, 'netState', 'guess_log', list);
-            }
+            const old = await db (NET_DB, 'netState', 'guess_log');
+            const list = Array.isArray (old) ? old : [];
+            for (const l of lines) list.push (l);
+            await db (NET_DB, 'netState', 'guess_log', list);
         }
         catch (e) { }
         netGuessLogBusy = false;
@@ -10963,8 +11122,8 @@ async function netGuessLoad ()
         let g = null, s = null, ok = true;
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv) { g = await db (srv, 'netState', 'guess'); s = await db (srv, 'netState', 'guess_score'); }
+            g = await db (NET_DB, 'netState', 'guess');
+            s = await db (NET_DB, 'netState', 'guess_score');
         }
         catch (e)
         {
@@ -11015,8 +11174,8 @@ function netGuessSave (now)
     {
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv) { await db (srv, 'netState', 'guess', netGuess); await db (srv, 'netState', 'guess_score', netGuessScore); }
+            await db (NET_DB, 'netState', 'guess', netGuess);
+            await db (NET_DB, 'netState', 'guess_score', netGuessScore);
         }
         catch (e) { }
         netGuessBusy = false;
@@ -11091,8 +11250,7 @@ async function netBoneLoad ()
         let v = null, ok = true;
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv) v = await db (srv, 'netState', 'bone');
+            v = await db (NET_DB, 'netState', 'bone');
         }
         catch (e)
         {
@@ -11134,11 +11292,7 @@ function netBoneSave (now)
     netBoneBusy = true;
     (async () =>
     {
-        try
-        {
-            const srv = dbServerList ()[0];
-            if (srv) await db (srv, 'netState', 'bone', netBoneLedger);
-        }
+        try { await db (NET_DB, 'netState', 'bone', netBoneLedger); }
         catch (e) { }
         netBoneBusy = false;
     }) ();
@@ -12544,8 +12698,7 @@ async function netMem ()
     let val = null;
     try
     {
-        const srv = dbServerList ()[0];
-        if (srv) val = await db (srv, 'netState', 'route_memory');
+        val = await db (NET_DB, 'netState', 'route_memory');
     }
     catch (e) { }
     netMemCache = { at: Date.now (), val: val };
@@ -12555,10 +12708,9 @@ async function netMemNote (kind, proxy)
 {
     try
     {
-        const srv = dbServerList ()[0];
-        if (!srv || !kind) return;
+        if (!kind) return;
         const val = { fingerprint: netFingerprint (), kind: String (kind), proxy: String (proxy || ''), at: Date.now () };
-        await db (srv, 'netState', 'route_memory', val);
+        await db (NET_DB, 'netState', 'route_memory', val);
         netMemCache = { at: Date.now (), val: val };
     }
     catch (e) { }
@@ -12567,12 +12719,11 @@ async function netMemWin (kind)            // по этому маршруту �
 {
     try
     {
-        const srv = dbServerList ()[0];
-        if (!srv || !kind) return;
+        if (!kind) return;
         const cur = (netMemCache && netMemCache.val) ? netMemCache.val : null;
         const val = Object.assign ({}, cur || {}, { fingerprint: netFingerprint (), kind: String (kind), at: Date.now () });
         val.wins = (cur && cur.kind === kind) ? ((cur.wins || 0) + 1) : 1;
-        await db (srv, 'netState', 'route_memory', val);
+        await db (NET_DB, 'netState', 'route_memory', val);
         netMemCache = { at: Date.now (), val: val };
     }
     catch (e) { }
@@ -21244,7 +21395,7 @@ async function voiceLogLoad ()
     voiceLogLoading = (async () =>
     {
         let val = null;
-        try { const srv = dbServerList ()[0]; if (srv) val = await db (srv, 'netState', 'voice'); }
+        try { val = await db (NET_DB, 'netState', 'voice'); }
         catch (e) { }
         const base = { n: 0, back: 0, kicked: 0, waitMs: 0, tries: 0, net: 0, netBack: 0, netWaitMs: 0, netFromCopy: 0,
             list: [], watch: [] };
@@ -21264,8 +21415,7 @@ function voiceLogSave ()
         voiceLogTimer = null;
         try
         {
-            const srv = dbServerList ()[0];
-            if (srv && voiceLog) await db (srv, 'netState', 'voice', voiceLog);
+            if (voiceLog) await db (NET_DB, 'netState', 'voice', voiceLog);
         }
         catch (e) { }
     }, 2000);
@@ -21631,6 +21781,10 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
         lines.push (/^  /.test (l) ? l : '• ' + l);
     lines.push ('• ' + voiceWatchLine (vlog.watch));
     lines.push ('• ' + gwHealthLine ());
+    {
+        const dcLine = discordOutageLine ();
+        if (dcLine) lines.push ('• 📡 ' + dcLine);
+    }
     for (const l of gwEventsLines (5)) lines.push (l);
     if (m)
     {
@@ -21759,14 +21913,15 @@ async function musicHealthCommand (interaction)
 {
     if (!isBotOwner (interaction.user.id))
         return interaction.reply ({ content: '🚫 `/health` -- личная команда владельца бота.', flags: MessageFlags.Ephemeral });
+    // v2.277: в личке сервера нет -- отвечаю общей сводкой (связь, голос, пути), без музыки и кнопок сервера.
     const guildId = interaction.guildId;
-    if (!guildId || !(guildId in SERVERS))
+    if (guildId && !(guildId in SERVERS))
         return interaction.reply ({ content: '🚫 Этот сервер боту не настроен: музыки и голоса здесь у него нет.', flags: MessageFlags.Ephemeral });
     await interaction.deferReply ({ flags: MessageFlags.Ephemeral });
-    const hr = await netHealthText (musicOf (guildId), guildId, interaction.user.id);
+    const hr = await netHealthText (guildId ? musicOf (guildId) : null, guildId || null, interaction.user.id);
     const rows = [];
     let hText = hr.text;
-    if (hr.owner)
+    if (hr.owner && guildId)
     {
         const rowV = new ActionRowBuilder ();
         rowV.addComponents (new ButtonBuilder ().setCustomId ('h:voice:real')
@@ -21774,7 +21929,7 @@ async function musicHealthCommand (interaction)
         rows.push (rowV);
         hText += '\n_«Проверить голос» -- по-настоящему: если я уже в канале и к медиа-адресу ходят пакеты, отвечу сразу и ничего не прерву; иначе выйду из канала на несколько секунд, проверю медиа-адрес и верну музыку на то же место (вход пробую дважды -- первый может не успеть после выхода). Если войти не выйдет, а музыка до проверки играла, так и скажу: голос сейчас работает, не вышло только новое подключение._';
     }
-    if (hr.fix)
+    if (hr.fix && guildId)
     {
         const row = new ActionRowBuilder ();
         if (hr.canStart)
