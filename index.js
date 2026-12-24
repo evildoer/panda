@@ -474,16 +474,36 @@ function startupLineVisible (line)   // в тихом запуске в конс
 // Теперь такие строки в лог не идут: они копятся в счётчике. Если запросы к Discord не доходят подряд
 // 1,5 минуты (с перерывами не больше минуты) -- в лог уходит одна понятная строка, а когда связь
 // вернулась -- ещё одна. Итог всегда виден в /health и по команде `panda health` в ЛС.
+// v2.283: о проблемах владелец узнаёт сам -- в ЛС приходят письма: при обрыве от 1,5 минуты, при
+// повторных сбоях (3 за 30 минут, не чаще раза в час) и когда связь вернулась.
 const DISCORD_OUTAGE_TELL_MS = 90 * 1000;
 const DISCORD_OUTAGE_GAP_MS = 60 * 1000;
+const DISCORD_ALERT_WINDOW_MS = 30 * 60 * 1000;
+const DISCORD_ALERT_MIN = 3;
+const DISCORD_ALERT_GAP_MS = 60 * 60 * 1000;
 const DISCORD_TIMEOUT_RE = /Connect Timeout Error|ConnectTimeoutError|UND_ERR_CONNECT_TIMEOUT/;
-const $dcOut = { start: 0, last: 0, n: 0, told: false, timer: null, lastEndAt: 0, lastDurMs: 0, lastN: 0 };
+const $dcOut = { start: 0, last: 0, n: 0, told: false, timer: null, lastEndAt: 0, lastDurMs: 0, lastN: 0,
+                 hits: [], lastAt: 0, alertAt: 0 };
 function discordIsTimeoutLine (line) { return DISCORD_TIMEOUT_RE.test (String (line || '')); }
 function dcDurText (ms)
 {
     const s = Math.max (0, Math.round ((Number (ms) || 0) / 1000));
     const m = Math.floor (s / 60), r = s % 60;
     return m ? m + ' мин' + (r ? ' ' + r + ' с' : '') : r + ' с';
+}
+function discordMail (text)
+{
+    if (!BOT_RUN) return;
+    whenClientReady (10000)
+        .then (ok => ok ? notifyHoster (text) : 0)
+        .catch (e => console.error ('[' + d () + '] [discord] письмо владельцу не ушло: ' + oneLine ((e && e.message) || e, 120)));
+}
+function discordAlert (text)
+{
+    $dcOut.alertAt = Date.now ();
+    if (!BOT_RUN) return;
+    console.error ('[' + d () + '] [discord] ' + text);
+    discordMail ('📡 ' + text + '. Это сеть или обход DPI, не база и не интенты; бот повторяет сам. Подробнее: /health');
 }
 function discordOutageFinish ()
 {
@@ -497,10 +517,15 @@ function discordOutageFinish ()
     $dcOut.lastN = n;
     console.error ('[' + d () + '] [discord] Discord снова отвечает: запросы не доходили ' + dcDurText (dur) +
         ' (повторов ' + n + ') -- работаю дальше');
+    discordMail ('✅ Discord снова отвечает: запросы к API не доходили ' + dcDurText (dur) +
+        ' (повторов ' + n + ') -- бот работает дальше');
 }
-function discordTimeoutNote ()
+function discordTimeoutNote (line)
 {
     const now = Date.now ();
+    $dcOut.lastAt = now;
+    $dcOut.hits.push (now);
+    while ($dcOut.hits.length && (now - $dcOut.hits[0]) > 86400000) $dcOut.hits.shift ();
     if (!$dcOut.start) $dcOut.start = now;
     $dcOut.last = now;
     $dcOut.n++;
@@ -513,19 +538,33 @@ function discordTimeoutNote ()
         console.error ('[' + d () + '] [discord] Discord не отвечает уже ' + dcDurText (now - $dcOut.start) +
             ': запросы падают по таймауту соединения (повторов ' + $dcOut.n + ') -- жду и повторяю сам; ' +
             'музыка, очередь и база целы');
+        discordAlert ('Discord не отвечает уже ' + dcDurText (now - $dcOut.start) +
+            ': запросы к API падают по таймауту соединения (повторов ' + $dcOut.n + ')');
+    }
+    else
+    {
+        const recent = $dcOut.hits.filter (_t => (now - _t) <= DISCORD_ALERT_WINDOW_MS).length;
+        if (recent >= DISCORD_ALERT_MIN && (now - $dcOut.alertAt) >= DISCORD_ALERT_GAP_MS)
+            discordAlert ('Discord: запросы к API не доходят — сбоев ' + recent + ' за ' +
+                Math.round (DISCORD_ALERT_WINDOW_MS / 60000) + ' мин');
     }
 }
 function discordOutageLine ()
 {
+    const more = $dcOut.hits.length ? '; сбоев запросов с запуска: ' + $dcOut.hits.length : '';
+    const now = Date.now ();
     if ($dcOut.start)
-        return $dcOut.told
-            ? 'Discord не отвечает уже ' + dcDurText (Date.now () - $dcOut.start) +
+        return ($dcOut.told
+            ? 'Discord не отвечает уже ' + dcDurText (now - $dcOut.start) +
               ' (запросы падают по таймауту соединения, повторов ' + $dcOut.n + ') -- жду и повторяю сам'
-            : 'Discord: запросы сейчас не доходят (' + dcDurText (Date.now () - $dcOut.start) +
-              ', повторов ' + $dcOut.n + ') -- это ещё шум сети, жду';
-    if ($dcOut.lastEndAt && (Date.now () - $dcOut.lastEndAt) < 24 * 60 * 60 * 1000)
-        return 'Discord: последняя недоступность ' + fmtAgo (Date.now () - $dcOut.lastEndAt) + ' назад, длилась ' +
-            dcDurText ($dcOut.lastDurMs) + ' (повторов ' + $dcOut.lastN + ')';
+            : 'Discord: запросы сейчас не доходят (' + dcDurText (now - $dcOut.start) +
+              ', повторов ' + $dcOut.n + ') -- это ещё шум сети, жду') + more;
+    if ($dcOut.lastEndAt && (now - $dcOut.lastEndAt) < 24 * 60 * 60 * 1000)
+        return 'Discord: последняя недоступность ' + fmtAgo (now - $dcOut.lastEndAt) + ' назад, длилась ' +
+            dcDurText ($dcOut.lastDurMs) + ' (повторов ' + $dcOut.lastN + ')' + more;
+    if ($dcOut.hits.length)
+        return 'Discord: запросы к API не доходили ' + $dcOut.hits.length + ' раз с запуска, последний ' +
+            fmtAgo (now - ($dcOut.lastAt || now)) + ' назад (таймаут соединения) -- бот повторял сам';
     return '';
 }
 
@@ -539,7 +578,7 @@ if (BOT_RUN)
     const _mirror = (syncSink, asyncSink, isErr) => (...args) =>
     {
         const line = logWithServerTag (utilMod.format (...args));
-        if (discordIsTimeoutLine (line)) { discordTimeoutNote (); return; }
+        if (discordIsTimeoutLine (line)) { discordTimeoutNote (line); return; }
         logFileWrite (line);
         if (!isErr && STARTUP_QUIET && $startupQuietOn && !startupLineVisible (line))
         {
@@ -10887,8 +10926,24 @@ async function runSelfTest ()
                             selfCheck ('Discord: в /health видно и текущую недоступность, и последнюю',
                                 l1.includes ('не отвечает уже') && l1.includes ('повторов 5') &&
                                 l2.includes ('последняя недоступность') && l2.includes ('2 мин 30 с'), l1 + ' | ' + l2);
+                            $dcOut.start = 0; $dcOut.told = false; $dcOut.lastEndAt = 0;
+                            $dcOut.hits = [Date.now () - 60000, Date.now () - 120000]; $dcOut.lastAt = Date.now () - 60000;
+                            const l3 = discordOutageLine ();
+                            selfCheck ('Discord: в /health видно и одиночные сбои без долгого обрыва',
+                                l3.includes ('не доходили 2') && l3.includes ('таймаут соединения'), l3);
+                            $dcOut.hits = []; $dcOut.lastAt = 0;
+                            Object.assign ($dcOut, { start: 0, last: 0, n: 0, told: false, alertAt: 0 });
+                            discordTimeoutNote ('[poll] Connect Timeout Error');
+                            discordTimeoutNote ('[poll] Connect Timeout Error');
+                            selfCheck ('Discord: одиночные сбои копятся в счётчике, тревоги без повтора нет',
+                                $dcOut.hits.length === 2 && $dcOut.n === 2 && $dcOut.told === false,
+                                'hits=' + $dcOut.hits.length + ' n=' + $dcOut.n);
+                            const prevAlertAt = $dcOut.alertAt;
+                            discordTimeoutNote ('[poll] Connect Timeout Error');
+                            selfCheck ('Discord: третий сбой за 30 минут поднимает тревогу (письмо владельцу)',
+                                $dcOut.hits.length === 3 && $dcOut.alertAt > prevAlertAt, 'hits=' + $dcOut.hits.length);
                         }
-                        finally { Object.assign ($dcOut, keep); }
+                        finally { if ($dcOut.timer) { clearTimeout ($dcOut.timer); $dcOut.timer = null; } Object.assign ($dcOut, keep); }
                     }
                     {
                         const OLD = '999999999999999999';
