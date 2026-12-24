@@ -1106,10 +1106,10 @@ function dbDumpCli ()
         console.log ('[dump] в config.json нет ни одного id сервера');
         return;
     }
-    if (_fs.existsSync (dbPickFile (NET_DB))) _servers.push (NET_DB);
+    if (_fs.existsSync (dbFileOf (NET_DB))) _servers.push (NET_DB);
     for (const _srv of _servers)
     {
-        const _file = dbPickFile (_srv);
+        const _file = dbFileOf (_srv);
         console.log ('');
         console.log ('[dump] === ' + (_srv === NET_DB
             ? 'общая сетевая книга (net.sqlite)'
@@ -1196,21 +1196,10 @@ function netCli ()       // разбор собранного: что знаем
     }
     const _fs = require ('fs');
     const _when = t => { try { return t ? new Date (t).toLocaleString ('ru-RU') : '--'; } catch (e) { return String (t); } };
-    const _servers = Object.keys (SERVERS).filter (_k => /^\d{17,20}$/.test (_k));
-    if (!_servers.length)
     {
-        console.log ('[net] в config.json нет ни одного id сервера');
-        return;
-    }
-    {
-        // v2.277: сетевая книга переехала в отдельный файл net.sqlite; старая раскладка (в базе первого
-        // сервера) тоже читается -- пока бот ни разу не запускался на новой версии.
-        const _netFile = dbPickFile (NET_DB);
-        const _isNet = _fs.existsSync (_netFile);
-        const _file = _isNet ? _netFile : dbPickFile (_servers[0]);
+        const _file = dbFileOf (NET_DB);
         console.log ('');
-        console.log ('[net] === что бот знает о сети (файл ' + _file.replace (/^.*[\\/]/, '') +
-            (_isNet ? ', общая сетевая книга' : ', старая раскладка: база первого сервера') + ') ===');
+        console.log ('[net] === что бот знает о сети (общая сетевая книга ' + _file + ') ===');
         if (!_fs.existsSync (_file))
         {
             console.log ('[net] файла базы нет: ' + _file);
@@ -1394,12 +1383,9 @@ function filesCli ()
         if (/^node\.(cmd|exe|bat)$/i.test (_name)) return ['«шим»/портативный Node: благодаря ему привычное `node .` запускает бота', 'НЕТ -- сломается запуск'];
         if (/^console\.bat$/i.test (_name)) return ['личная мелочь владельца (в git не попадает)', 'можно, если не нужна'];
         if (_name === '.gitignore' || _name === '.gitattributes') return ['что не попадает в git (токены, базы, точки)', 'НЕТ'];
-        if (_name === 'data') return ['папка баз: рабочие базы <id сервера>.sqlite и net.sqlite; в data/backups -- копии с датой, точки и отложенные restore (старые базы из корня бот переносит сюда сам)', 'НЕТ -- тут все данные бота'];
-        if (_name === 'net.sqlite') return ['общая сетевая книга (старая раскладка в корне -- при запуске переедет в data/)', 'НЕТ'];
-        if (/^\d{17,20}\.sqlite$/i.test (_name)) return ['база сервера (старая раскладка в корне -- при запуске переедет в data/)', 'НЕТ'];
+        if (_name === 'data') return ['папка баз: рабочие базы <id сервера>.sqlite и net.sqlite; в data/backups -- копии с датой, точки и отложенные restore', 'НЕТ -- тут все данные бота'];
         if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами по backup_keep)'];
         if (/\.broken\.sqlite$/i.test (_name)) return ['побитая база, отложенная командой restore', 'можно, когда убедишься, что не нужна'];
-        if (/\.root-old\.sqlite$/i.test (_name)) return ['база из корня, отложенная после переезда в data/ (не используется)', 'можно, когда убедишься, что не нужна'];
         if (/\.check-.*\.sqlite$/i.test (_name)) return ['контрольная точка базы (`node . checkpoint`); бот их не удаляет', 'можно, когда сам решишь'];
         if (/\.sqlite-(journal|wal|shm)$/i.test (_name)) return ['хвост незакрытой транзакции SQLite', 'можно, когда бот выключен'];
         if (_name === 'tools') return ['инструменты рядом с ботом: обход блокировки (`obhod.cmd` и `zapret-pick.ps1`) и его журнал в `zapret-work`',
@@ -2130,15 +2116,6 @@ function gwEventsLines (n = 5)
 }
 
 function dbFileOf (_srv)   { return DB_DIR + '/' + _srv + '.sqlite'; }
-function dbLegacyFileOf (_srv) { return __dirname + '/' + _srv + '.sqlite'; }
-function dbPickFile (_srv)      // где база сейчас: в data/ или (до первого запуска новой версии) ещё в корне
-{
-    const _f = require ('fs');
-    const _cur = dbFileOf (_srv), _old = dbLegacyFileOf (_srv);
-    if (_f.existsSync (_cur)) return _cur;
-    if (_f.existsSync (_old)) return _old;
-    return _cur;
-}
 // v2.198 -- ЖУРНАЛ WAL. Раньше каждая запись переписывала страницы базы на месте через журнал отката:
 // 1 МБ книги -- это десятки МБ записи на диск, а на выходе журнал доходил до 3,8 МБ. В режиме WAL новые
 // страницы дописываются в отдельный файл <база>-wal и переносятся в базу при контрольной точке, читатели
@@ -2281,117 +2258,9 @@ function dbCopyAndVerify (_src, _dst, _expectRows)
     }
 }
 
-// v2.277 -- однократный переезд сетевой книги (netState и dnsbook) из базы первого сервера в net.sqlite.
-// Повторный запуск ничего не находит и ничего не делает. Если перенос не удался, книга остаётся где была.
-function dbNetMigrate ()
-{
-    const _f = require ('fs');
-    const _srv = dbServerListOn ()[0];
-    if (!_srv) return false;
-    const _src = dbFileOf (_srv), _dst = dbFileOf (NET_DB);
-    if (!_f.existsSync (_src)) return false;
-    let DatabaseSync = null;
-    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { return false; }
-    let _s = null, _n = null;
-    try
-    {
-        _s = new DatabaseSync (_src);
-        _s.exec ('PRAGMA busy_timeout=15000');
-        let _rows = [];
-        try { _rows = _s.prepare ("SELECT key, value FROM keyv WHERE key LIKE 'netState:%' OR key LIKE 'dnsbook:%'").all (); }
-        catch (e) { return false; }
-        if (!_rows.length) return false;
-        dbEnsureDirs ();
-        _n = new DatabaseSync (_dst);
-        _n.exec ('PRAGMA busy_timeout=15000');
-        _n.exec ('CREATE TABLE IF NOT EXISTS keyv(key VARCHAR(255) PRIMARY KEY, value TEXT )');
-        const _ins = _n.prepare ('INSERT OR REPLACE INTO keyv (key, value) VALUES (?, ?)');
-        for (const _r of _rows) _ins.run (String (_r.key), _r.value);
-        _s.exec ("DELETE FROM keyv WHERE key LIKE 'netState:%' OR key LIKE 'dnsbook:%'");
-        console.log ('[' + (d()) + '] [db] сетевая книга переехала в отдельный файл net.sqlite: ' + _rows.length +
-            ' ' + plural (_rows.length, 'запись', 'записи', 'записей') + '; из базы сервера ' + _srv + ' они убраны');
-        return true;
-    }
-    catch (e)
-    {
-        console.log ('[' + (d()) + '] [db] переезд сетевой книги в net.sqlite не удался: ' + oneLine ((e && e.message) || e) +
-            ' -- оставляю её в базе сервера, как было');
-        return false;
-    }
-    finally
-    {
-        try { if (_s) _s.close (); } catch (e) { }
-        try { if (_n) _n.close (); } catch (e) { }
-    }
-}
-
-// v2.279 -- перевод баз и копий в папки data/ и data/backups/. Старые файлы из корня переносятся
-// один раз при первом запуске новой версии; журналы -wal/-shm переезжают вместе с базой.
-function dbDirMigrate ()
-{
-    const _f = require ('fs');
-    dbEnsureDirs ();
-    let _moved = 0;
-    for (const _nm of [...dbServerList (), NET_DB])
-    {
-        const _src = dbLegacyFileOf (_nm), _dst = dbFileOf (_nm);
-        if (!_f.existsSync (_src)) continue;
-        if (_f.existsSync (_dst))
-        {
-            // база уже в data/ (файл в корне -- остаток старой версии): отвожу его в data/backups, не удаляю
-            let _okOld = true;
-            for (const _suf of ['', '-wal', '-shm', '-journal'])
-            {
-                const _s = _src + _suf;
-                if (!_f.existsSync (_s)) continue;
-                try { _f.renameSync (_s, DB_BACKUP_DIR + '/' + _nm + '.root-old.sqlite' + _suf); }
-                catch (e) { _okOld = false; }
-            }
-            console.log ('[' + (d()) + '] [db] ' + _nm + '.sqlite уже есть в data/; файл из корня ' +
-                (_okOld ? 'отложен в data/backups как ' + _nm + '.root-old.sqlite'
-                        : 'убрать не смог (занят) -- разберись вручную'));
-            continue;
-        }
-        let _ok = true;
-        const _done = [];
-        for (const _suf of ['', '-wal', '-shm', '-journal'])
-        {
-            const _s = _src + _suf, _t = _dst + _suf;
-            if (!_f.existsSync (_s)) continue;
-            try { _f.renameSync (_s, _t); _done.push ([_s, _t]); }
-            catch (e) { _ok = false; break; }
-        }
-        if (!_ok)
-        {
-            // откат уже перенесённых частей, чтобы база не разорвалась на две папки
-            for (const _p of _done.reverse ()) { try { _f.renameSync (_p[1], _p[0]); } catch (e) { } }
-            console.log ('[' + (d()) + '] [db] не смог перенести ' + _nm + '.sqlite в data/ (файл занят -- перенос при следующем запуске)');
-            continue;
-        }
-        _moved++;
-        console.log ('[' + (d()) + '] [db] база ' + _nm + '.sqlite переехала в папку data/');
-    }
-    let _list = [], _copies = 0;
-    const _skipped = [];
-    try { _list = _f.readdirSync (__dirname); } catch (e) { _list = []; }
-    for (const _f2 of _list)
-    {
-        if (!/^(?:\d{17,20}|net)\.(?:backup-.*|check-.*|broken)\.sqlite$/i.test (_f2)) continue;
-        const _s = __dirname + '/' + _f2, _t = DB_BACKUP_DIR + '/' + _f2;
-        if (_f.existsSync (_t)) { _skipped.push (_f2); continue; }
-        try { _f.renameSync (_s, _t); _copies++; }
-        catch (e) { _skipped.push (_f2); }
-    }
-    if (_copies) console.log ('[' + (d()) + '] [db] старые копии и точки перенесены в data/backups: ' + _copies);
-    if (_skipped.length) console.log ('[' + (d()) + '] [db] не перенёс в data/backups: ' + _skipped.join (', ') +
-        ' (такой файл там уже есть или он занят)');
-    return _moved + _copies > 0;
-}
-
 function dbStartupGuard ()
 {
-    dbDirMigrate ();
-    dbNetMigrate ();
+    dbEnsureDirs ();
     const _f = require ('fs');
     const _good = [], _bad = [];
     for (const _srv of dbOperListOn ())
@@ -2813,13 +2682,6 @@ function dbArgAfter (_cmd)
     const _a = process.argv.slice (2);
     const _i = _a.findIndex (_x => new RegExp ('^' + _cmd + '$', 'i').test (_x));
     return _i >= 0 ? (_a[_i + 1] || '') : '';
-}
-
-// v2.279: консольные команды базы завершаются раньше стартового досмотра -- перенос в data/ делаю и для них.
-if (process.argv.slice (2).some (_a => /^(?:backup|backups|checkpoint|restore|compact)$/i.test (_a)))
-{
-    dbDirMigrate ();
-    dbNetMigrate ();
 }
 
 if (process.argv.slice (2).some (_a => /^backup$/i.test (_a)))
@@ -15157,7 +15019,7 @@ function cacheQueueSaved (server)
     // последняя записанная очередь этого сервера: только чтение (бот может работать прямо сейчас)
     let DatabaseSync = null;
     try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { }
-    const file = dbPickFile (server);
+    const file = dbFileOf (server);
     if (!DatabaseSync || !fsMod.existsSync (file)) return null;
     let db = null, rows = [];
     try
