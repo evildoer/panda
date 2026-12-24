@@ -10921,12 +10921,19 @@ async function runSelfTest ()
                         SERVERS[OLD] = { name: 'net-test', allow: true };
                         try
                         {
-                            selfCheck ('базы: сетевая книга -- отдельный файл net.sqlite',
-                                dbFileOf (NET_DB) === __dirname + '/net.sqlite' &&
-                                dbOperName (NET_DB) === 'net (сетевая книга)' &&
-                                dbOperListOn ().includes (NET_DB) && dbOperListOn ().includes (OLD));
+                                                selfCheck ('базы: сетевая книга -- отдельный файл net.sqlite',
+                        dbFileOf (NET_DB) === __dirname + '/net.sqlite' &&
+                        dbOperName (NET_DB) === 'net (сетевая книга)' &&
+                        dbOperListOn ().includes (NET_DB) && dbOperListOn ().includes (OLD));
                         }
                         finally { if (had) SERVERS[OLD] = prev; else delete SERVERS[OLD]; }
+                    }
+                    {
+                        const dmBody = dmHealthCommandBody ();
+                        selfCheck ('health: команда для лички -- только BotDM, без ограничений прав сервера',
+                            dmBody.name === 'health' && Array.isArray (dmBody.contexts) &&
+                            dmBody.contexts.length === 1 && dmBody.contexts[0] === InteractionContextType.BotDM &&
+                            !('default_member_permissions' in dmBody), dmBody);
                     }
                     if (OWNER_HOSTER)
                     {
@@ -23174,6 +23181,16 @@ const musicCommands =
              )),
 ].map (c => c.toJSON ());
 
+// v2.278: /health в личке бота -- та же команда, но только для контекста BotDM и без ограничения по правам
+// сервера (в ЛС ролей нет). Сама проверка владельца остаётся в musicHealthCommand.
+function dmHealthCommandBody ()
+{
+    const body = healthCommand.toJSON ();
+    body.contexts = [InteractionContextType.BotDM];
+    delete body.default_member_permissions;
+    return body;
+}
+
 async function registerMusicCommands ()
 {
     const appId = (client.user && client.user.id) || APP_ID_FOR_REGISTER;
@@ -23191,10 +23208,11 @@ async function registerMusicCommands ()
     const rest = new REST ({ version: '10' }).setToken (TOKEN);
     try
     {
-        // убираю старую общую команду /health (она была видна всем и в личке); теперь /health -- только на серверах
-        await rest.put (Routes.applicationCommands (appId), { body: [] });
+        // v2.278: общая /health -- только для лички бота (BotDM): в серверах её перекрывает серверная /health,
+        // а запуск всё равно только для владельца (проверка в musicHealthCommand). Без OWNER не ставим.
+        await rest.put (Routes.applicationCommands (appId), { body: OWNER_HOSTER ? [dmHealthCommandBody ()] : [] });
     }
-    catch (e) { console.error ('[music] не смог очистить общие команды: ' + e.message); }
+    catch (e) { console.error ('[music] не смог обновить общие команды: ' + e.message); }
     for (let server in SERVERS)
     {
         if (!SERVERS[server].allow) continue;
