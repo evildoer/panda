@@ -104,6 +104,7 @@ const
     show_privacy_url,
     backup_minutes,
     backup_keep,
+    backup_keep_days,
     log_dir, log_keep_months,
 }
 = CONFIG_RAW;
@@ -1384,7 +1385,7 @@ function filesCli ()
         if (/^console\.bat$/i.test (_name)) return ['личная мелочь владельца (в git не попадает)', 'можно, если не нужна'];
         if (_name === '.gitignore' || _name === '.gitattributes') return ['что не попадает в git (токены, базы, точки)', 'НЕТ'];
         if (_name === 'data') return ['папка баз: рабочие базы <id сервера>.sqlite и net.sqlite; в data/backups -- копии с датой, точки и отложенные restore', 'НЕТ -- тут все данные бота'];
-        if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами по backup_keep)'];
+        if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами: backup_keep_days, backup_keep)'];
         if (/\.broken\.sqlite$/i.test (_name)) return ['побитая база, отложенная командой restore', 'можно, когда убедишься, что не нужна'];
         if (/\.check-.*\.sqlite$/i.test (_name)) return ['контрольная точка базы (`node . checkpoint`); бот их не удаляет', 'можно, когда сам решишь'];
         if (/\.sqlite-(journal|wal|shm)$/i.test (_name)) return ['хвост незакрытой транзакции SQLite', 'можно, когда бот выключен'];
@@ -2322,7 +2323,7 @@ function dbBackupCli ()
     $cliOwnScreen ();
     let _fail = 0;
     console.log ('[backup] копия базы: <имя>.sqlite -> <имя>.backup-<дата>_<время>.sqlite' +
-        (BACKUP_KEEP ? ' (самых свежих держу ' + BACKUP_KEEP + ', самая старая уходит сама; backup_keep)' : ' (старые копии не убираю: backup_keep = 0)'));
+        (BACKUP_KEEP ? ' (' + dbKeepNote () + ')' : ' (старые копии не убираю: backup_keep = 0)'));
     for (const _srv of dbOperListOn ())
     {
         const _res = dbBackupMake (_srv);
@@ -2336,7 +2337,7 @@ function dbBackupCli ()
         console.log ('[backup] ' + _srv + ': копия сделана -- ' + dbTail (_res.path) + ' (' + _res.rows + ' ' +
             plural (_res.rows, 'запись', 'записи', 'записей') + ', файл прочитан)' +
             (_res.empty ? ' -- база сейчас пуста, так и записано' : '') +
-            (_res.gone.length ? ', старых копий убрал ' + _res.gone.length + ' (backup_keep: ' + BACKUP_KEEP + ')' : ''));
+            (_res.gone.length ? ', старых копий убрал ' + _res.gone.length + ' (' + dbKeepNote () + ')' : ''));
     }
     return _fail ? 1 : 0;
 }
@@ -2347,6 +2348,19 @@ const BACKUP_KEEP = (() =>
     if (!Number.isFinite (_v) || _v < 0) return 5;
     return Math.floor (_v);
 }) ();
+// v2.282: сколько ДНЕЙ держать копии с датой; моложе срока не удаляются, даже если их больше backup_keep.
+// 0 -- на срок не смотреть, держать только backup_keep последних.
+const BACKUP_KEEP_DAYS = (() =>
+{
+    const _v = Number (backup_keep_days);
+    if (!Number.isFinite (_v) || _v < 0) return 7;
+    return Math.floor (_v);
+}) ();
+function dbKeepNote ()
+{
+    if (!BACKUP_KEEP) return 'старые копии не удаляю (backup_keep: 0)';
+    return 'держу копии за ' + BACKUP_KEEP_DAYS + ' дн., но не меньше ' + BACKUP_KEEP + ' последних';
+}
 const dbTail = _p => String (_p).replace (/^.*[\\/]/, '');
 function dbCheckStamp ()
 {
@@ -2389,15 +2403,25 @@ function dbBackupLatest (_srv)
     if (_all.length) return { name: dbTail (_all[_all.length - 1].name), path: _all[_all.length - 1].path };
     return null;
 }
+function dbBackupStampMs (_name, _srv)
+{
+    const _pre = _srv + '.backup-';
+    const _m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec (_name.slice (_pre.length, _pre.length + 19));
+    return _m ? new Date (+_m[1], +_m[2] - 1, +_m[3], +_m[4], +_m[5], +_m[6]).getTime () : 0;
+}
 function dbBackupRotate (_srv)
 {
     const _f = require ('fs');
     if (!BACKUP_KEEP) return [];
     const _all = dbBackupFiles (_srv);
     const _gone = [];
+    const _fresh = BACKUP_KEEP_DAYS ? Date.now () - BACKUP_KEEP_DAYS * 86400000 : 0;
     while (_all.length > BACKUP_KEEP)
     {
-        const _old = _all.shift ();
+        const _old = _all[0];
+        const _t = dbBackupStampMs (_old.name, _srv);
+        if (_fresh && _t && _t >= _fresh) break;      // копия ещё моложе срока -- не трогаю
+        _all.shift ();
         try { _f.rmSync (_old.path, { force: true }); _gone.push (_old.name); } catch (e) { }
     }
     return _gone;
@@ -2473,7 +2497,7 @@ function dbBackupsCli ()
                 console.log (_line ('копия ' + _lbl (_srv, _c.name), _c.path, dbIntegrity (_c.path)));
         if (_bakAll.length)
             console.log ('[backups]   копий с датой: ' + _bakAll.length +
-                (BACKUP_KEEP ? ' (держу до ' + BACKUP_KEEP + ': backup_keep)' : ' (старые не убираю: backup_keep = 0)'));
+                (BACKUP_KEEP ? ' (' + dbKeepNote () + ')' : ' (старые не убираю: backup_keep = 0)'));
         const _ch = dbCheckFiles (_srv);
         if (!_ch.length)
             console.log ('[backups]   точек нет (сделать: node . checkpoint [метка]; бот их не удаляет)');
@@ -2644,7 +2668,7 @@ function dbCompactCli ()
         }
         console.log ('[compact] ' + _nm + ': копия на всякий случай -- ' + dbTail (_bak.path) + ' (' + _bak.rows + ' ' +
             plural (_bak.rows, 'запись', 'записи', 'записей') + ', файл прочитан)' +
-            (_bak.gone.length ? ', старых копий убрал ' + _bak.gone.length + ' (держу ' + BACKUP_KEEP + ')' : ''));
+            (_bak.gone.length ? ', старых копий убрал ' + _bak.gone.length + ' (' + dbKeepNote () + ')' : ''));
         const _vac = dbCompactMake (_file);
         if (!_vac.ok)
         {
@@ -2673,7 +2697,7 @@ function dbCompactCli ()
             plural (_after.rows, 'запись', 'записи', 'записей') + ' (как было), integrity_check: ok');
     }
     console.log ('[compact] свободные страницы копятся снова по мере удаления записей -- команду можно повторять когда угодно;' +
-        ' копии с датой уходят сами' + (BACKUP_KEEP ? ' (держу ' + BACKUP_KEEP + ')' : '') + '.');
+        ' копии с датой уходят сами' + (BACKUP_KEEP ? ' (' + dbKeepNote () + ')' : '') + '.');
     return _fail ? 1 : 0;
 }
 
@@ -2793,7 +2817,7 @@ function dbBackupTick ()
         console.log ('[' + (d()) + '] [backup] ' + _name + ': копия ' + dbTail (_res.path).replace (_srv + '.backup-', '') +
             ' (' + _res.rows + ' ' + plural (_res.rows, 'запись', 'записи', 'записей') + ', файл прочитан)' +
             (_res.empty ? ' -- база сейчас пуста, так и записано' : '') +
-            (_res.gone.length ? ', старых копий убрал ' + _res.gone.length + ' (держу ' + BACKUP_KEEP + ')' : ''));
+            (_res.gone.length ? ', старых копий убрал ' + _res.gone.length + ' (' + dbKeepNote () + ')' : ''));
     }
 }
 if (BOT_RUN && BACKUP_EVERY_MINUTES > 0)
@@ -2801,8 +2825,7 @@ if (BOT_RUN && BACKUP_EVERY_MINUTES > 0)
     console.log ('[' + new Date ().toLocaleString () + '] [db] плановые копии базы: каждые ' +
         BACKUP_EVERY_MINUTES + ' мин, пока бот работает (backup_minutes; 0 -- только при старте и вручную) -- ' +
         'каждый проход видно в логе [backup]; ' +
-        (BACKUP_KEEP ? 'держу последние ' + BACKUP_KEEP + ' копий с датой в имени (backup_keep; 0 -- не убирать старые)'
-                     : 'старые копии с датой не удаляю (backup_keep: 0)') +
+        (BACKUP_KEEP ? dbKeepNote () + ' (backup_keep_days, backup_keep)' : 'старые копии с датой не удаляю (backup_keep: 0)') +
         ', контрольные точки бот не удаляет');
     setInterval (dbBackupTick, BACKUP_EVERY_MINUTES * 60 * 1000);
 }
@@ -7426,7 +7449,7 @@ const CONFIG_ORDER = {
         ['DEBUG', 'MESSAGE_CONTENT', 'GUILD_MEMBERS', 'startup_quiet'],
         ['STARTUP_DM', 'OWNER', 'owner_mail_in_log_channel'],
         ['privacy_url', 'show_privacy_url'],
-        ['backup_minutes', 'backup_keep'],
+        ['backup_minutes', 'backup_keep', 'backup_keep_days'],
         ['log_dir', 'log_keep_months'],
         ['MUSIC'],
         ['SERVERS'],
@@ -10880,6 +10903,9 @@ async function runSelfTest ()
                             dbBrokenOf (NET_DB) === __dirname + '/data/backups/net.broken.sqlite' &&
                             dbOperName (NET_DB) === 'net (сетевая книга)' &&
                             dbOperListOn ().includes (NET_DB) && dbOperListOn ().includes (OLD));
+                        selfCheck ('копии: срок хранения считается по дате в имени',
+                            dbBackupStampMs (OLD + '.backup-2026-12-24_07-56-30.sqlite', OLD) ===
+                            new Date (2026, 11, 24, 7, 56, 30).getTime());
                         }
                         finally { if (had) SERVERS[OLD] = prev; else delete SERVERS[OLD]; }
                     }
@@ -15235,6 +15261,7 @@ function configCli ()
     row ('show_privacy_url', YN (SHOW_PRIVACY_URL), hasTop ('show_privacy_url') ? 'config.json' : 'по умолчанию (показывать)');
     row ('backup_minutes', BACKUP_EVERY_MINUTES + (BACKUP_EVERY_MINUTES ? ' мин' : ' (только при старте и вручную)'), hasTop ('backup_minutes') ? 'config.json' : 'по умолчанию (60)');
     row ('backup_keep (копий с датой)', BACKUP_KEEP + (BACKUP_KEEP ? '' : ' (старые не убираю)'), hasTop ('backup_keep') ? 'config.json' : 'по умолчанию (5)');
+    row ('backup_keep_days (дней хранить копии)', BACKUP_KEEP_DAYS ? BACKUP_KEEP_DAYS + ' дн.' : '0 (смотреть только на backup_keep)', hasTop ('backup_keep_days') ? 'config.json' : 'по умолчанию (7)');
     row ('log_dir', LOG_DIR, hasTop ('log_dir') ? 'config.json' : 'по умолчанию (logs)');
     row ('log_keep_months', LOG_KEEP_MONTHS || '0 (не удалять)', hasTop ('log_keep_months') ? 'config.json' : 'по умолчанию (0)');
 
