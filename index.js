@@ -1205,10 +1205,9 @@ function netCli ()       // разбор собранного: что знаем
     {
         // v2.277: сетевая книга переехала в отдельный файл net.sqlite; старая раскладка (в базе первого
         // сервера) тоже читается -- пока бот ни разу не запускался на новой версии.
-        const _netFile = dbFileOf (NET_DB), _netRoot = __dirname + '/' + NET_DB + '.sqlite';
-        const _file = [_netFile, _netRoot, dbFileOf (_servers[0]), __dirname + '/' + _servers[0] + '.sqlite']
-            .find (_p => _fs.existsSync (_p)) || _netFile;
-        const _isNet = (_file === _netFile || _file === _netRoot);
+        const _netFile = dbPickFile (NET_DB);
+        const _isNet = _fs.existsSync (_netFile);
+        const _file = _isNet ? _netFile : dbPickFile (_servers[0]);
         console.log ('');
         console.log ('[net] === что бот знает о сети (файл ' + _file.replace (/^.*[\\/]/, '') +
             (_isNet ? ', общая сетевая книга' : ', старая раскладка: база первого сервера') + ') ===');
@@ -1400,6 +1399,7 @@ function filesCli ()
         if (/^\d{17,20}\.sqlite$/i.test (_name)) return ['база сервера (старая раскладка в корне -- при запуске переедет в data/)', 'НЕТ'];
         if (/\.backup-.*\.sqlite$/i.test (_name)) return ['копия базы с датой в имени (сделана при старте, по таймеру backup_minutes или командой `node . backup`)', 'можно (самые старые уходят сами по backup_keep)'];
         if (/\.broken\.sqlite$/i.test (_name)) return ['побитая база, отложенная командой restore', 'можно, когда убедишься, что не нужна'];
+        if (/\.root-old\.sqlite$/i.test (_name)) return ['база из корня, отложенная после переезда в data/ (не используется)', 'можно, когда убедишься, что не нужна'];
         if (/\.check-.*\.sqlite$/i.test (_name)) return ['контрольная точка базы (`node . checkpoint`); бот их не удаляет', 'можно, когда сам решишь'];
         if (/\.sqlite-(journal|wal|shm)$/i.test (_name)) return ['хвост незакрытой транзакции SQLite', 'можно, когда бот выключен'];
         if (_name === 'tools') return ['инструменты рядом с ботом: обход блокировки (`obhod.cmd` и `zapret-pick.ps1`) и его журнал в `zapret-work`',
@@ -2338,7 +2338,18 @@ function dbDirMigrate ()
         if (!_f.existsSync (_src)) continue;
         if (_f.existsSync (_dst))
         {
-            console.log ('[' + (d()) + '] [db] ' + _nm + '.sqlite есть и в корне, и в data/ -- ничего не трогаю, разберись вручную');
+            // база уже в data/ (файл в корне -- остаток старой версии): отвожу его в data/backups, не удаляю
+            let _okOld = true;
+            for (const _suf of ['', '-wal', '-shm', '-journal'])
+            {
+                const _s = _src + _suf;
+                if (!_f.existsSync (_s)) continue;
+                try { _f.renameSync (_s, DB_BACKUP_DIR + '/' + _nm + '.root-old.sqlite' + _suf); }
+                catch (e) { _okOld = false; }
+            }
+            console.log ('[' + (d()) + '] [db] ' + _nm + '.sqlite уже есть в data/; файл из корня ' +
+                (_okOld ? 'отложен в data/backups как ' + _nm + '.root-old.sqlite'
+                        : 'убрать не смог (занят) -- разберись вручную'));
             continue;
         }
         let _ok = true;
@@ -2414,13 +2425,11 @@ function dbStartupGuard ()
         console.log ('[' + new Date ().toLocaleString () + '] [db] базы: ' + _good.join (' | '));
     for (const _srv of dbServerList ())
     {
-        if (serverOn (_srv)) continue;
-        const _left = [dbFileOf (_srv)].filter (_x => _f.existsSync (_x));
-        if (!_left.length) continue;
+        if (serverOn (_srv) || !_f.existsSync (dbFileOf (_srv))) continue;
         console.log ('[' + new Date ().toLocaleString () + '] [db] ' + _srv +
             ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '') +
             ' выключен в конфиге (allow: false или ключа нет) -- базу ему не веду' +
-            ', но лежит ' + _left[0] + ' (не нужен -- удали)');
+            ', но лежит ' + dbFileOf (_srv) + ' (не нужен -- удали)');
     }
     if (!_bad.length) return;
     console.log ('' + '='.repeat (72));
@@ -2526,7 +2535,6 @@ function dbBackupRotate (_srv)
 }
 function dbBackupMake (_srv)
 {
-    dbEnsureDirs ();
     const _file = dbFileOf (_srv), _cur = dbIntegrity (_file);
     if (!_cur.exists) return { ok: false, why: 'базы ещё нет -- копировать нечего' };
     if (!_cur.ok) return { ok: false, why: 'база ПОВРЕЖДЕНА (' + _cur.why + ') -- копию не делаю' };
@@ -2540,7 +2548,6 @@ function dbBackupMake (_srv)
 }
 function dbCheckpointMake (_srv, _label)
 {
-    dbEnsureDirs ();
     const _file = dbFileOf (_srv);
     const _cur = dbIntegrity (_file);
     if (!_cur.exists) return { ok: false, why: 'базы ещё нет -- точку делать не из чего' };
@@ -2950,7 +2957,7 @@ function dbMake (_server, _namespace)
         {
             // busyTimeout: если в ту же базу в этот момент пишет консольная команда, бот подождёт, а не получит SQLITE_BUSY;
             // throwOnErrors: сбой чтения видно исключением, а не «пустым» значением, которое затирало накопленное
-            store: new KeyvSqlite ({ uri: 'sqlite://' + __dirname + '/' + _server + '.sqlite', busyTimeout: 15000 }),
+            store: new KeyvSqlite ({ uri: 'sqlite://' + dbFileOf (_server), busyTimeout: 15000 }),
             namespace: _namespace,
             serialize: dbSerialize,
             deserialize: dbDeserialize,
@@ -15150,7 +15157,7 @@ function cacheQueueSaved (server)
     // последняя записанная очередь этого сервера: только чтение (бот может работать прямо сейчас)
     let DatabaseSync = null;
     try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { }
-    const file = pathMod.join (__dirname, server + '.sqlite');
+    const file = dbPickFile (server);
     if (!DatabaseSync || !fsMod.existsSync (file)) return null;
     let db = null, rows = [];
     try
