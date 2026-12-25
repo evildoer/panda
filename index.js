@@ -91,6 +91,33 @@ function earlyConfigCrash (e)
 // v2.285: проверка config.json до запуска -- `node . config --check`. Читает файл как текст и разбирает
 // JSON; при ошибке показывает строку, столбец, само место и подсказку. Одна пропущенная запятая в
 // config.json роняет бот на старте (см. earlyConfigCrash), а эта команда говорит, что поправить.
+// BOM (\uFEFF) в начале файла: require ('./config.json') его снимает, а JSON.parse -- нет.
+function jsonNoBom (s)
+{
+    return String (s === undefined || s === null ? '' : s).replace (/^\uFEFF/, '');
+}
+function configJsonErrorPos (text, reason)
+{
+    let pos = -1;
+    let m = /position\s+(\d+)/i.exec (reason);
+    if (m) pos = Number (m[1]);
+    if (!(pos >= 0) || pos > text.length)
+    {
+        m = /line\s+(\d+)\s+column\s+(\d+)/i.exec (reason);
+        if (m)
+        {
+            const lineNo = Number (m[1]), colNo = Number (m[2]);
+            const arr = text.split ('\n');
+            let p = 0;
+            for (let i = 0; i < lineNo - 1 && i < arr.length; i++) p += arr[i].length + 1;
+            pos = Math.min (text.length, p + Math.max (0, colNo - 1));
+        }
+    }
+    // «Unexpected end of JSON input» приходит без позиции: файл оборван или пуст -- ошибка в конце.
+    if (pos < 0 && /end of JSON input/i.test (reason)) pos = text.length;
+    if (pos < 0) pos = 0;
+    return pos;
+}
 function configJsonReadIssue ()
 {
     const _fs = require ('fs');
@@ -103,27 +130,13 @@ function configJsonReadIssue ()
         return { ok: false, missing: !_fs.existsSync (full),
             reason: 'файл не читается (' + String ((e && e.message) || e) + ')' };
     }
-    try { JSON.parse (raw); }
+    // BOM снимаю до разбора: require ('./config.json') его тоже снимает, а JSON.parse -- нет.
+    const text = jsonNoBom (raw);
+    try { JSON.parse (text); }
     catch (e)
     {
         const reason = String ((e && e.message) || e);
-        const text = raw.replace (/^\uFEFF/, '');
-        let pos = -1;
-        let m = /position\s+(\d+)/i.exec (reason);
-        if (m) pos = Number (m[1]);
-        if (!(pos >= 0) || pos > text.length)
-        {
-            m = /line\s+(\d+)\s+column\s+(\d+)/i.exec (reason);
-            if (m)
-            {
-                const lineNo = Number (m[1]), colNo = Number (m[2]);
-                const arr = text.split ('\n');
-                let p = 0;
-                for (let i = 0; i < lineNo - 1 && i < arr.length; i++) p += arr[i].length + 1;
-                pos = Math.min (text.length, p + Math.max (0, colNo - 1));
-            }
-        }
-        if (pos < 0) pos = 0;
+        const pos = configJsonErrorPos (text, reason);
         const before = text.slice (0, pos);
         const lineStart = before.lastIndexOf ('\n') + 1;
         return {
@@ -4479,6 +4492,117 @@ function modNick (server, member, waitMs = NICK_SETTLE_MS)
     return job.promise;
 }
 
+// Роли-запреты (SERVERS.<id>.role_for_no_*): роль выдаёт владелец канала (у него есть ManageRoles),
+// а бот держит этой роли запрет в правах голосового канала: без запрета в самом канале роль
+// ничего не запрещает (права @everyone сильнее запрета в роли).
+//   role_for_no_speak  -- не говорить (Speak)
+//   role_for_no_stream -- не делиться экраном (Stream)
+//   role_for_no_media  -- не прикреплять файлы, ссылки, эмодзи и стикеры (чат комнаты)
+//   role_for_no_chat   -- не писать в чат комнаты (SendMessages)
+// Пустой ключ или не id роли -- ключ не используется.
+const ROLE_NO_RULES =
+[
+    ['role_for_no_speak',  { Speak: false }],
+    ['role_for_no_stream', { Stream: false }],
+    ['role_for_no_media',  { AttachFiles: false, EmbedLinks: false, UseExternalEmojis: false, UseExternalStickers: false }],
+    ['role_for_no_chat',   { SendMessages: false }],
+];
+// Список ролей сервера для прав канала: [{ id, keys, patch }]. Одинаковый id в двух ключах даёт
+// один patch и один запрос в Discord; неверные id пропускаются (о них говорит [config] при запуске).
+function roleNoList (server)
+{
+    const s = (SERVERS && SERVERS[server]) || {};
+    const byId = new Map ();
+    for (const [key, perms] of ROLE_NO_RULES)
+    {
+        const id = String (s[key] === undefined || s[key] === null ? '' : s[key]).trim ();
+        if (!/^\d{17,20}$/.test (id)) continue;
+        if (!byId.has (id)) byId.set (id, { id: id, keys: [], patch: {} });
+        const rec = byId.get (id);
+        rec.keys.push (key);
+        Object.assign (rec.patch, perms);
+    }
+    return [...byId.values ()];
+}
+// Что из запретов роли в канале ещё не стоит: {} -- уже всё как надо (лишних правок не шлём).
+function roleNoMissingPatch (overwrites, id, patch)
+{
+    const ow = overwrites && typeof overwrites.get === 'function' ? overwrites.get (id) : null;
+    const out = {};
+    for (const name of Object.keys (patch))
+    {
+        const flag = PermissionsBitField.Flags[name];
+        if (!ow || !ow.deny || !ow.deny.has (flag) || (ow.allow && ow.allow.has (flag))) out[name] = false;
+    }
+    return Object.keys (out).length ? out : null;
+}
+// Личная комната: запреты ролей сразу входят в список прав при создании канала -- не ждём
+// отдельных запросов и не бывает мига, когда роль ещё не запрещена.
+function roleNoAddOverwrites (server, overwrites)
+{
+    let added = 0;
+    for (const rec of roleNoList (server))
+    {
+        let denyBits = 0n;
+        for (const name of Object.keys (rec.patch)) denyBits |= BigInt (PermissionsBitField.Flags[name]);
+        const ow = overwrites.find (o => String (o.id) === rec.id && o.type === 0);
+        if (ow)
+        {
+            ow.allow = ow.allow & ~denyBits;
+            if ((ow.deny & denyBits) !== denyBits) { ow.deny = ow.deny | denyBits; added++; }
+        }
+        else { overwrites.push ({ id: rec.id, type: 0, allow: 0n, deny: denyBits }); added++; }
+    }
+    return added;
+}
+const $roleNoBlocked = new Map ();          // 'сервер:id роли' -> до какого времени не дёргать Discord
+const ROLE_NO_BLOCK_MS = 10 * 60 * 1000;
+async function roleNoEnsure (server, channel)
+{
+    if (!channel || channel.type !== ChannelType.GuildVoice ||
+        !channel.permissionOverwrites || !channel.permissionOverwrites.cache) return 0;
+    let done = 0;
+    for (const rec of roleNoList (server))
+    {
+        const blockKey = server + ':' + rec.id;
+        if (($roleNoBlocked.get (blockKey) || 0) > Date.now ()) continue;
+        const patch = roleNoMissingPatch (channel.permissionOverwrites.cache, rec.id, rec.patch);
+        if (!patch) continue;
+        try
+        {
+            await channel.permissionOverwrites.edit (rec.id, patch);
+            done++;
+        }
+        catch (e)
+        {
+            const code = Number ((e && e.code) || (e && e.rawError && e.rawError.code) || 0);
+            if (code === 10003 || code === 10013 || code === 40032) continue;   // канала уже нет (успели удалить)
+            const why = String ((e && e.message) || '');
+            const key = rec.keys.join ('/');
+            $roleNoBlocked.set (blockKey, Date.now () + ((code === 10011 || code === 50013) ? ROLE_NO_BLOCK_MS : 60 * 1000));
+            if (code === 10011 || /unknown role/i.test (why))
+                console.error ('[' + (d()) + '] [config] ' + key + ' = ' + rec.id + ': такой роли на сервере нет -- запрет в каналах не поставить');
+            else if (code === 50013 || /missing permissions/i.test (why))
+                console.error ('[' + (d()) + '] [config] ' + key + ' = ' + rec.id + ': не хватает прав -- роль выше роли бота или нет права «Управлять ролями», запрет в каналах не поставить');
+            else
+                console.error ('[' + (d()) + '] [roles] ' + key + ' = ' + rec.id + ': запрет в «' + channel.name + '» не поставить (' + oneLine ((e && e.message) || e) + ')');
+        }
+    }
+    return done;
+}
+// Догнать запреты ролей в уже существующих голосовых каналах (запуск и редкий обход по кэшу).
+async function roleNoCatchUp (server)
+{
+    if (!SERVERS[server] || !SERVERS[server].allow || !roleNoList (server).length) return 0;
+    const guild = client.guilds.cache.get (server);
+    if (!guild) return 0;
+    let changed = 0;
+    for (const ch of guild.channels.cache.values ())
+        if (ch && ch.type === ChannelType.GuildVoice)
+            changed += await roleNoEnsure (server, ch);
+    return changed;
+}
+
 client.on ('channelCreate', async (newChannel) =>
 {
     const guild = newChannel.guild ?? client.guilds.cache.get (newChannel.guildId);
@@ -4491,7 +4615,7 @@ client.on ('channelCreate', async (newChannel) =>
             if (newChannel.type === ChannelType.GuildVoice)
             {
 var bitrate = 64;
-                switch (newChannel.guild.premiumTier)
+                switch (guild.premiumTier)
                 {
                        case   'NONE': bitrate =  96; break;
                        case 'TIER_1': bitrate = 128; break;
@@ -4499,58 +4623,8 @@ var bitrate = 64;
                        case 'TIER_3': bitrate = 384; break;
                 }
                 newChannel.setBitrate (bitrate * 1000)
-                .catch (e => console.error ('[channelCreate] ошибка битрейта: ' + e.message));
-                if (SERVERS[server].role_for_no_stream)
-                {
-                    newChannel.permissionOverwrites.edit
-                    (
-                        SERVERS[server]
-                            .role_for_no_stream,
-                        {
-                            Stream: false,
-                        }
-                    )
-                    .catch (console.error);
-                };
-                if (SERVERS[server].role_for_no_speak)
-                {
-                    newChannel.permissionOverwrites.edit
-                    (
-                        SERVERS[server]
-                            .role_for_no_speak,
-                        {
-                            Speak: false,
-                        }
-                    )
-                    .catch (console.error);
-                };
-                if (SERVERS[server].role_for_no_media)
-                {
-                    newChannel.permissionOverwrites.edit
-                    (
-                        SERVERS[server]
-                            .role_for_no_media,
-                        {
-                            AttachFiles: false,
-                            EmbedLinks: false,
-                            UseExternalEmojis: false,
-                            UseExternalStickers: false,
-                        }
-                    )
-                    .catch (console.error);
-                };
-                if (SERVERS[server].role_for_no_chat)
-                {
-                    newChannel.permissionOverwrites.edit
-                    (
-                        SERVERS[server]
-                            .role_for_no_chat,
-                        {
-                            SendMessages: false,
-                        }
-                    )
-                    .catch (console.error);
-                };
+                .catch (e => console.error ('[channelCreate] ошибка битрейта: ' + oneLine ((e && e.message) || e)));
+                await roleNoEnsure (server, newChannel);
                 let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
@@ -4605,6 +4679,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
         const log_channel = SERVERS[server].log_channel;
         if (newChannel.type === ChannelType.GuildVoice)
         {
+            await roleNoEnsure (server, newChannel);
             let oldOwners = await ownersOf (oldChannel);
             let owners = await ownersOf (newChannel);
             if (oldChannel.name !== newChannel.name)
@@ -4856,11 +4931,13 @@ async function logSendOnce (channelId, payload)
     }
     await sendFit (ch, payload);
 }
-function logBgSchedule ()
+function logBgSchedule (delayMs)
 {
     if ($logBgBusy || $logBgTimer || !$logBgQueue.length) return;
     const head = $logBgQueue[0];
-    const ms = LOG_BG_RETRY_MS[Math.min (head.tries, LOG_BG_RETRY_MS.length - 1)];
+    const ms = delayMs === undefined
+        ? LOG_BG_RETRY_MS[Math.min (head.tries, LOG_BG_RETRY_MS.length - 1)]
+        : Math.max (0, Number (delayMs) || 0);
     $logBgTimer = setTimeout (logBgRun, ms);
     if ($logBgTimer.unref) $logBgTimer.unref ();
 }
@@ -4881,10 +4958,12 @@ async function logBgRun ()
     if ($logBgBusy || !$logBgQueue.length) return;
     $logBgBusy = true;
     const item = $logBgQueue[0];
+    let sentOne = false;
     try
     {
         await logSendOnce (item.channelId, item.payload);
         $logBgQueue.shift ();
+        sentOne = true;
         console.log ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' дошла (попыток в фоне: ' + (item.tries + 1) + ')');
     }
     catch (e)
@@ -4902,7 +4981,8 @@ async function logBgRun ()
     finally
     {
         $logBgBusy = false;
-        logBgSchedule ();
+        // связь вернулась: следующие отложенные записи отправляю сразу, а не жду 15 с на каждую
+        logBgSchedule (sentOne ? 0 : undefined);
     }
 }
 function logTo (channelId)
@@ -4911,6 +4991,13 @@ function logTo (channelId)
         send: async (payload) =>
         {
             if (!channelId) return false;
+            // Пока в очереди есть отложенные записи этого же журнала, новую не шлю сразу: иначе
+            // она обгонит старые и порядок в журнале сервера перепутается.
+            if ($logBgQueue.some (it => String (it.channelId) === String (channelId)) && logBgPush (channelId, payload))
+            {
+                console.error ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
+                return 'queued';
+            }
             for (let i = 0; ; i++)
             {
                 try { await logSendOnce (channelId, payload); return true; }
@@ -4927,9 +5014,11 @@ function logTo (channelId)
                     if (next === undefined)
                     {
                         if (retry && logBgPush (channelId, payload))
+                        {
                             console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
-                        else
-                            console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
+                            return 'queued';
+                        }
+                        console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
                         return false;
                     }
                     await logWait (next);
@@ -5254,7 +5343,7 @@ async function voiceRoomTell (source, state, r, on, room, o)
                     timestamp: dt (),
                 }],
             });
-            results.push ('журнал сервера: ' + (sent ? 'записал' : 'не вышло'));
+            results.push ('журнал сервера: ' + (sent === true ? 'записал' : (sent === 'queued' ? 'отложил (повторю в фоне)' : 'не вышло')));
         }
         else results.push ('журнал сервера: не настроен');
         if (member.user.bot)
@@ -7122,6 +7211,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     const ownOw = overwrites.find (o => String (o.id) === String (member.id) && o.type === 1);
     if (ownOw) ownOw.allow = ownOw.allow | allowBits;
     else overwrites.push ({ id: member.id, type: 1, allow: allowBits, deny: 0n });
+    roleNoAddOverwrites (server, overwrites);
     let created = await guild.channels.create
     (
         {
@@ -7414,9 +7504,9 @@ function configDriftIssues ()
     const _exFile = _path.join (__dirname, 'config.example.json');
     if (!_fs.existsSync (_exFile)) return [];
     let _ex = null;
-    try { _ex = JSON.parse (_fs.readFileSync (_exFile, 'utf8')); } catch (e) { return []; }
+    try { _ex = JSON.parse (jsonNoBom (_fs.readFileSync (_exFile, 'utf8'))); } catch (e) { return []; }
     let _cfg = null;
-    try { _cfg = JSON.parse (_fs.readFileSync (_path.join (__dirname, 'config.json'), 'utf8')); } catch (e) { return []; }
+    try { _cfg = JSON.parse (jsonNoBom (_fs.readFileSync (_path.join (__dirname, 'config.json'), 'utf8'))); } catch (e) { return []; }
     const _srvEx = (_ex.SERVERS || {})['ID_СЕРВЕРА'] || {};
     const _isKey = _k => !/_comment$/.test (_k) && !/^_/.test (_k);
     const _count = _o => Object.keys (_o || {}).filter (_isKey).length;
@@ -7500,7 +7590,7 @@ function configCommentsApply (raw, exRaw)
 {
     const res = { raw: raw, changed: false, fixed: 0, added: 0, order: false, list: [] };
     let ex = null, tpl = null, cfg = null;
-    try { ex = JSON.parse (exRaw); tpl = configLayoutTemplate (exRaw); cfg = JSON.parse (raw); }
+    try { ex = JSON.parse (jsonNoBom (exRaw)); tpl = configLayoutTemplate (jsonNoBom (exRaw)); cfg = JSON.parse (jsonNoBom (raw)); }
     catch (e) { return res; }
     const eol = raw.includes ('\r\n') ? '\r\n' : '\n';
     function groupOf (level, key)
@@ -7732,7 +7822,7 @@ function configLayout (file)
     if (!_fs.existsSync (full)) return null;
     const text = _fs.readFileSync (full, 'utf8');
     let json = null;
-    try { json = JSON.parse (text); } catch (e) { return { text, json: null, entries: [], broken: oneLine (e && e.message || e) }; }
+    try { json = JSON.parse (jsonNoBom (text)); } catch (e) { return { text, json: null, entries: [], broken: oneLine (e && e.message || e) }; }
     const lines = text.split ('\n');
     const entries = [];
     const stack = {};
@@ -8199,6 +8289,9 @@ client.on
             // v2.222: после запуска догоняю доп. права владельцев: role_for_manage или
             // role_for_manage_toggle могли поменяться, пока бот был выключен.
             await catchUpOwnerRights (server);
+            const _roleNo = await roleNoCatchUp (server);
+            if (_roleNo)
+                console.log ('[' + (d()) + '] [roles] роли-запреты: поставил запрет в голосовых каналах (' + _roleNo + ')');
             // v2.265: ключи в никах проверяю сразу после запуска, не дожидаясь тика 45 с.
             await sweepNicks (server);
         }
@@ -8222,6 +8315,7 @@ client.on
                             () => personalRoomSweep (server),
                             () => personalRoomLobbyCheck (server),
                             () => ownerCatchUpTick (server),
+                            () => roleNoCatchUp (server),
                         ];
                         for (let step of steps)
                         {
@@ -11243,6 +11337,42 @@ async function runSelfTest ()
                         if (prevGuild === undefined) client.guilds.cache.delete (SRV);
                         else client.guilds.cache.set (SRV, prevGuild);
                     }
+                }
+                {
+                    // роли-запреты: одна роль в двух ключах -- один запрос, запреты сливаются;
+                    // уже стоящий запрет не переписывается; личная комната получает запрет сразу.
+                    setSrv ({ role_for_no_speak: '123456789012345678', role_for_no_stream: '123456789012345678',
+                        role_for_no_media: 'не-id', role_for_no_chat: '' });
+                    const rnoList = roleNoList (SRV);
+                    selfCheck ('роли-запреты: одна роль в двух ключах -- один запрос, оба запрета в нём',
+                        rnoList.length === 1 && rnoList[0].patch.Speak === false && rnoList[0].patch.Stream === false &&
+                        rnoList[0].keys.length === 2, rnoList);
+                    const rnoCache = new Map ();
+                    const rnoEdits = [];
+                    const rnoCh = { id: 'ch1', type: ChannelType.GuildVoice, name: 'комната',
+                        permissionOverwrites: { cache: rnoCache, edit: async (id, patch) => { rnoEdits.push ([id, patch]); } } };
+                    await roleNoEnsure (SRV, rnoCh);
+                    selfCheck ('роли-запреты: в новом канале запрет ставится один раз на роль',
+                        rnoEdits.length === 1 && rnoEdits[0][0] === '123456789012345678' &&
+                        rnoEdits[0][1].Speak === false && rnoEdits[0][1].Stream === false, rnoEdits);
+                    const bitsBoth = new PermissionsBitField (PermissionsBitField.Flags.Speak | PermissionsBitField.Flags.Stream);
+                    rnoCache.set ('123456789012345678', { type: 0, allow: new PermissionsBitField (), deny: bitsBoth });
+                    rnoEdits.length = 0;
+                    await roleNoEnsure (SRV, rnoCh);
+                    selfCheck ('роли-запреты: где запрет уже стоит -- канал не трогаем', rnoEdits.length === 0, rnoEdits);
+                    rnoCache.set ('123456789012345678', { type: 0,
+                        allow: new PermissionsBitField (PermissionsBitField.Flags.Speak),
+                        deny: new PermissionsBitField (PermissionsBitField.Flags.Stream) });
+                    rnoEdits.length = 0;
+                    await roleNoEnsure (SRV, rnoCh);
+                    selfCheck ('роли-запреты: если кто-то разрешил Speak роли -- бот возвращает запрет',
+                        rnoEdits.length === 1 && rnoEdits[0][1].Speak === false && !('Stream' in rnoEdits[0][1]), rnoEdits);
+                    const rnoOw = [{ id: 'cat-role', type: 0, allow: 0n, deny: 0n }];
+                    roleNoAddOverwrites (SRV, rnoOw);
+                    const rnoRole = rnoOw.find (o => o.id === '123456789012345678');
+                    selfCheck ('роли-запреты: личная комната получает запрет сразу при создании',
+                        !!rnoRole && rnoRole.type === 0 && (rnoRole.deny & bitsBoth.bitfield) === bitsBoth.bitfield, rnoOw);
+                    setSrv ({});
                 }
                 {
                     // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
@@ -15497,6 +15627,14 @@ function configCheckCli ()
         return 1;
     }
     console.log ('[config] config.json разобран: ошибок синтаксиса нет (строк ' + issue.lines + ', байт ' + issue.bytes + ')');
+    const fatal = [];
+    if (!String (TOKEN === undefined || TOKEN === null ? '' : TOKEN).trim ())
+        fatal.push ('TOKEN не задан -- бот не запустится; впиши токен бота в config.json');
+    if (fatal.length)
+    {
+        console.log ('[config] ОШИБКИ (' + fatal.length + '):');
+        for (const i of fatal) console.log ('[config]   ' + i);
+    }
     const issues = configSanityIssues ();
     const drift = configDriftIssues ();
     const tmpl = configTemplateIssues ();
@@ -15518,9 +15656,10 @@ function configCheckCli ()
         for (const i of tmpl.soft) console.log ('[config]   ' + i);
     }
     console.log ('[config] config.json не изменялся (привести к виду эталона: node . config)');
-    if (tmpl.hard.length)
+    const hardTotal = tmpl.hard.length + fatal.length;
+    if (hardTotal)
     {
-        console.log ('[config] итог: есть ошибки (' + tmpl.hard.length + ') -- см. выше');
+        console.log ('[config] итог: есть ошибки (' + hardTotal + ') -- см. выше');
         return 1;
     }
     console.log ('[config] итог: ошибок нет -- можно запускать бота');
