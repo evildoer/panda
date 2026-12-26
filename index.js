@@ -94,29 +94,24 @@ function earlyConfigCrash (e)
 // BOM (\uFEFF) в начале файла: require ('./config.json') его снимает, а JSON.parse -- нет.
 function jsonNoBom (s)
 {
-    return String (s === undefined || s === null ? '' : s).replace (/^\uFEFF/, '');
+    return String (s ?? '').replace (/^\uFEFF/, '');
 }
+// Место ошибки в тексте (смещение от начала файла) по сообщению JSON.parse.
+// Без позиции приходят два сообщения Node 24:
+//   «Unexpected end of JSON input» -- файл оборван или пуст: ошибка в конце;
+//   «Unexpected token '}', ..."кусок" is not valid JSON» -- в куске текст вокруг ошибки:
+//   с «...» впереди он начинается за 10 знаков до неё, так что позиция = начало куска + 10.
 function configJsonErrorPos (text, reason)
 {
-    let pos = -1;
-    let m = /position\s+(\d+)/i.exec (reason);
-    if (m) pos = Number (m[1]);
-    if (!(pos >= 0) || pos > text.length)
-    {
-        m = /line\s+(\d+)\s+column\s+(\d+)/i.exec (reason);
-        if (m)
-        {
-            const lineNo = Number (m[1]), colNo = Number (m[2]);
-            const arr = text.split ('\n');
-            let p = 0;
-            for (let i = 0; i < lineNo - 1 && i < arr.length; i++) p += arr[i].length + 1;
-            pos = Math.min (text.length, p + Math.max (0, colNo - 1));
-        }
-    }
-    // «Unexpected end of JSON input» приходит без позиции: файл оборван или пуст -- ошибка в конце.
-    if (pos < 0 && /end of JSON input/i.test (reason)) pos = text.length;
-    if (pos < 0) pos = 0;
-    return pos;
+    const pm = /position\s+(\d+)/i.exec (reason);
+    if (pm && Number (pm[1]) <= text.length) return Number (pm[1]);
+    if (/end of JSON input/i.test (reason)) return text.length;
+    const tm = /^Unexpected token '(.+?)', (\.\.\.)?"([\s\S]*)"(?:\.\.\.)? is not valid JSON$/.exec (reason);
+    if (!tm) return 0;
+    const at = text.indexOf (tm[3]);
+    if (at < 0) return 0;
+    if (tm[2]) return Math.min (text.length - 1, at + 10);
+    return Math.min (text.length - 1, at + Math.max (0, tm[3].indexOf (tm[1])));
 }
 function configJsonReadIssue ()
 {
@@ -4524,10 +4519,10 @@ function roleNoList (server)
     }
     return [...byId.values ()];
 }
-// Что из запретов роли в канале ещё не стоит: {} -- уже всё как надо (лишних правок не шлём).
+// Что из запретов роли в канале ещё не стоит: null -- уже всё как надо (лишних правок не шлём).
 function roleNoMissingPatch (overwrites, id, patch)
 {
-    const ow = overwrites && typeof overwrites.get === 'function' ? overwrites.get (id) : null;
+    const ow = overwrites.get (id);
     const out = {};
     for (const name of Object.keys (patch))
     {
@@ -4575,14 +4570,14 @@ async function roleNoEnsure (server, channel)
         }
         catch (e)
         {
-            const code = Number ((e && e.code) || (e && e.rawError && e.rawError.code) || 0);
-            if (code === 10003 || code === 10013 || code === 40032) continue;   // канала уже нет (успели удалить)
-            const why = String ((e && e.message) || '');
+            const code = Number ((e && e.code) || 0);
+            if (code === 10003) continue;   // канала уже нет (успели удалить)
             const key = rec.keys.join ('/');
-            $roleNoBlocked.set (blockKey, Date.now () + ((code === 10011 || code === 50013) ? ROLE_NO_BLOCK_MS : 60 * 1000));
-            if (code === 10011 || /unknown role/i.test (why))
+            const serious = code === 10011 || code === 50013;   // не та роль или мало прав -- 10 минут не дёргаю
+            $roleNoBlocked.set (blockKey, Date.now () + (serious ? ROLE_NO_BLOCK_MS : 60 * 1000));
+            if (code === 10011)
                 console.error ('[' + (d()) + '] [config] ' + key + ' = ' + rec.id + ': такой роли на сервере нет -- запрет в каналах не поставить');
-            else if (code === 50013 || /missing permissions/i.test (why))
+            else if (code === 50013)
                 console.error ('[' + (d()) + '] [config] ' + key + ' = ' + rec.id + ': не хватает прав -- роль выше роли бота или нет права «Управлять ролями», запрет в каналах не поставить');
             else
                 console.error ('[' + (d()) + '] [roles] ' + key + ' = ' + rec.id + ': запрет в «' + channel.name + '» не поставить (' + oneLine ((e && e.message) || e) + ')');
@@ -4934,9 +4929,8 @@ async function logSendOnce (channelId, payload)
 function logBgSchedule (delayMs)
 {
     if ($logBgBusy || $logBgTimer || !$logBgQueue.length) return;
-    const head = $logBgQueue[0];
     const ms = delayMs === undefined
-        ? LOG_BG_RETRY_MS[Math.min (head.tries, LOG_BG_RETRY_MS.length - 1)]
+        ? LOG_BG_RETRY_MS[Math.min ($logBgQueue[0].tries, LOG_BG_RETRY_MS.length - 1)]
         : Math.max (0, Number (delayMs) || 0);
     $logBgTimer = setTimeout (logBgRun, ms);
     if ($logBgTimer.unref) $logBgTimer.unref ();
@@ -5011,17 +5005,18 @@ function logTo (channelId)
                     }
                     const retry = logRetryable (e);
                     const next = retry ? LOG_RETRY_DELAYS_MS[i] : undefined;
-                    if (next === undefined)
+                    if (next !== undefined)
                     {
-                        if (retry && logBgPush (channelId, payload))
-                        {
-                            console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
-                            return 'queued';
-                        }
-                        console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
-                        return false;
+                        await logWait (next);
+                        continue;
                     }
-                    await logWait (next);
+                    if (retry && logBgPush (channelId, payload))
+                    {
+                        console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
+                        return 'queued';
+                    }
+                    console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
+                    return false;
                 }
             }
         },
@@ -7590,7 +7585,13 @@ function configCommentsApply (raw, exRaw)
 {
     const res = { raw: raw, changed: false, fixed: 0, added: 0, order: false, list: [] };
     let ex = null, tpl = null, cfg = null;
-    try { ex = JSON.parse (jsonNoBom (exRaw)); tpl = configLayoutTemplate (jsonNoBom (exRaw)); cfg = JSON.parse (jsonNoBom (raw)); }
+    try
+    {
+        const exText = jsonNoBom (exRaw);
+        ex = JSON.parse (exText);
+        tpl = configLayoutTemplate (exText);
+        cfg = JSON.parse (jsonNoBom (raw));
+    }
     catch (e) { return res; }
     const eol = raw.includes ('\r\n') ? '\r\n' : '\n';
     function groupOf (level, key)
@@ -7820,9 +7821,9 @@ function configLayout (file)
     const _fs = require ('fs'), _path = require ('path');
     const full = _path.join (__dirname, file);
     if (!_fs.existsSync (full)) return null;
-    const text = _fs.readFileSync (full, 'utf8');
+    const text = jsonNoBom (_fs.readFileSync (full, 'utf8'));
     let json = null;
-    try { json = JSON.parse (jsonNoBom (text)); } catch (e) { return { text, json: null, entries: [], broken: oneLine (e && e.message || e) }; }
+    try { json = JSON.parse (text); } catch (e) { return { text, json: null, entries: [], broken: oneLine (e && e.message || e) }; }
     const lines = text.split ('\n');
     const entries = [];
     const stack = {};
@@ -15627,17 +15628,13 @@ function configCheckCli ()
         return 1;
     }
     console.log ('[config] config.json разобран: ошибок синтаксиса нет (строк ' + issue.lines + ', байт ' + issue.bytes + ')');
-    const fatal = [];
-    if (!String (TOKEN === undefined || TOKEN === null ? '' : TOKEN).trim ())
-        fatal.push ('TOKEN не задан -- бот не запустится; впиши токен бота в config.json');
-    if (fatal.length)
-    {
-        console.log ('[config] ОШИБКИ (' + fatal.length + '):');
-        for (const i of fatal) console.log ('[config]   ' + i);
-    }
     const issues = configSanityIssues ();
     const drift = configDriftIssues ();
     const tmpl = configTemplateIssues ();
+    const hard = tmpl.hard.slice ();
+    // Без TOKEN бот не запустится -- это ошибка, а не замечание.
+    if (!String (TOKEN || '').trim ())
+        hard.push ('TOKEN не задан -- бот не запустится; впиши токен бота в config.json');
     if (!issues.length) console.log ('[config] замечаний [config] нет');
     else
     {
@@ -15645,10 +15642,10 @@ function configCheckCli ()
         for (const i of issues) console.log ('[config]   ' + i);
     }
     for (const i of drift) console.log ('[config] ' + i);
-    if (tmpl.hard.length)
+    if (hard.length)
     {
-        console.log ('[config] ШАБЛОНЫ КОНФИГОВ (РАСХОЖДЕНИЕ, ' + tmpl.hard.length + '):');
-        for (const i of tmpl.hard) console.log ('[config]   ' + i);
+        console.log ('[config] ОШИБКИ (' + hard.length + '):');
+        for (const i of hard) console.log ('[config]   ' + i);
     }
     if (tmpl.soft.length)
     {
@@ -15656,10 +15653,9 @@ function configCheckCli ()
         for (const i of tmpl.soft) console.log ('[config]   ' + i);
     }
     console.log ('[config] config.json не изменялся (привести к виду эталона: node . config)');
-    const hardTotal = tmpl.hard.length + fatal.length;
-    if (hardTotal)
+    if (hard.length)
     {
-        console.log ('[config] итог: есть ошибки (' + hardTotal + ') -- см. выше');
+        console.log ('[config] итог: есть ошибки (' + hard.length + ') -- см. выше');
         return 1;
     }
     console.log ('[config] итог: ошибок нет -- можно запускать бота');
