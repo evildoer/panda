@@ -4903,8 +4903,21 @@ function whoText (who)
 const LOG_RETRY_DELAYS_MS = [2000];
 const LOG_BG_RETRY_MS = [15000, 30000, 60000, 120000];
 const LOG_BG_MAX = 40;
-const $logBgQueue = [];
-let $logBgTimer = null, $logBgBusy = false;
+// v2.299: у каждого журнала своя фоновая очередь: недоступный канал одного сервера больше не
+// задерживает отправку записей в журналы других серверов.
+const $logBg = new Map ();          // ключ канала -> { list, timer, busy }
+function logBgOf (channelId)
+{
+    const key = String (channelId);
+    let st = $logBg.get (key);
+    if (!st) { st = { list: [], timer: null, busy: false }; $logBg.set (key, st); }
+    return st;
+}
+function logBgPending (channelId)
+{
+    const st = $logBg.get (String (channelId));
+    return !!(st && st.list.length);
+}
 function logRetryable (e)
 {
     if (!e) return false;
@@ -4931,37 +4944,42 @@ async function logSendOnce (channelId, payload)
     }
     await sendFit (ch, payload);
 }
-function logBgSchedule (delayMs)
+function logBgSchedule (channelId, delayMs)
 {
-    if ($logBgBusy || $logBgTimer || !$logBgQueue.length) return;
+    const st = logBgOf (channelId);
+    if (st.busy || st.timer || !st.list.length) return;
     const ms = delayMs === undefined
-        ? LOG_BG_RETRY_MS[Math.min ($logBgQueue[0].tries, LOG_BG_RETRY_MS.length - 1)]
+        ? LOG_BG_RETRY_MS[Math.min (st.list[0].tries, LOG_BG_RETRY_MS.length - 1)]
         : Math.max (0, Number (delayMs) || 0);
-    $logBgTimer = setTimeout (logBgRun, ms);
-    if ($logBgTimer.unref) $logBgTimer.unref ();
+    st.timer = setTimeout (() => logBgRun (channelId), ms);
+    if (st.timer.unref) st.timer.unref ();
 }
 function logBgPush (channelId, payload)
 {
-    if ($logBgQueue.length >= LOG_BG_MAX)
+    const st = logBgOf (channelId);
+    if (st.list.length >= LOG_BG_MAX)
     {
-        console.error ('[log] отложенных записей уже ' + $logBgQueue.length + ' -- новую не беру (журнал ' + channelId + ')');
+        console.error ('[log] отложенных записей уже ' + st.list.length + ' -- новую не беру (журнал ' + channelId + ')');
         return false;
     }
-    $logBgQueue.push ({ channelId, payload, tries: 0 });
-    logBgSchedule ();
+    st.list.push ({ channelId, payload, tries: 0 });
+    logBgSchedule (channelId);
     return true;
 }
-async function logBgRun ()
+async function logBgRun (channelId)
 {
-    $logBgTimer = null;
-    if ($logBgBusy || !$logBgQueue.length) return;
-    $logBgBusy = true;
-    const item = $logBgQueue[0];
+    const key = String (channelId);
+    const st = $logBg.get (key);
+    if (!st) return;
+    st.timer = null;
+    if (st.busy || !st.list.length) return;
+    st.busy = true;
+    const item = st.list[0];
     let sentOne = false;
     try
     {
         await logSendOnce (item.channelId, item.payload);
-        $logBgQueue.shift ();
+        st.list.shift ();
         sentOne = true;
         console.log ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' дошла (попыток в фоне: ' + (item.tries + 1) + ')');
     }
@@ -4972,16 +4990,23 @@ async function logBgRun ()
         const noCh = !!(e && e.logNoChannel);
         if (noCh || !logRetryable (e) || item.tries >= LOG_BG_RETRY_MS.length)
         {
-            $logBgQueue.shift ();
+            st.list.shift ();
             console.error ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' не дошла (' +
                 (noCh ? why : 'попыток ' + item.tries + ', причина: ' + why) + ') -- пропущена');
         }
     }
     finally
     {
-        $logBgBusy = false;
-        // связь вернулась: следующие отложенные записи отправляю сразу, а не жду 15 с на каждую
-        logBgSchedule (sentOne ? 0 : undefined);
+        st.busy = false;
+        if (!st.list.length)
+        {
+            if ($logBg.get (key) === st) $logBg.delete (key);
+        }
+        else
+        {
+            // связь вернулась: следующие отложенные записи этого журнала отправляю сразу
+            logBgSchedule (channelId, sentOne ? 0 : undefined);
+        }
     }
 }
 // Очередь отправки на каждый журнал: записи одного канала уходят строго по одной и по порядку.
@@ -5012,7 +5037,7 @@ async function logSendOrdered (channelId, payload)
         console.error (msg);
         return 'queued';
     };
-    if ($logBgQueue.some (it => String (it.channelId) === String (channelId)))
+    if (logBgPending (channelId))
         return queueIt ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
     for (let i = 0; ; i++)
     {
@@ -5666,15 +5691,36 @@ function voiceStateSnap (st)
     return snap;
 }
 
-client.on ('voiceStateUpdate', async (oldStateRaw, newStateRaw) =>
+// v2.299: события одного участника идут строго по одному: если он быстро нажал мут и сразу вышел,
+// второе событие ждёт конца первого. Снимок берётся сразу в обработчике, ещё до очереди.
+const $voiceStateChains = new Map ();
+function voiceStateEnqueue (key, fn)
 {
-    const server = newStateRaw.guild.id;
-    if (server in SERVERS && SERVERS[server].allow)
+    const prev = $voiceStateChains.get (key) || Promise.resolve ();
+    const job = prev.then (fn, fn);
+    const tail = job.catch (e => console.error ('[voiceStateUpdate] ' + oneLine ((e && e.message) || e)));
+    $voiceStateChains.set (key, tail);
+    tail.then (() => { if ($voiceStateChains.get (key) === tail) $voiceStateChains.delete (key); });
+    return job;
+}
+
+client.on ('voiceStateUpdate', (oldStateRaw, newStateRaw) =>
+{
+    try
     {
+        const server = newStateRaw.guild.id;
+        if (!(server in SERVERS && SERVERS[server].allow)) return;
         const oldState = voiceStateSnap (oldStateRaw);
         const newState = voiceStateSnap (newStateRaw);
+        voiceStateEnqueue (server + ':' + newState.id, () => handleVoiceStateUpdate (server, oldState, newState));
+    }
+    catch (e) { console.error ('[voiceStateUpdate] ' + oneLine ((e && e.message) || e)); }
+});
+
+async function handleVoiceStateUpdate (server, oldState, newState)
+{
         logVoiceEvent (oldState, newState);
-        if (newState.id === client.user.id)
+        if (client.user && newState.id === client.user.id)
         {
             const from = oldState.channelId, to = newState.channelId;
             const mSelf = $music[server];
@@ -5842,8 +5888,7 @@ client.on ('voiceStateUpdate', async (oldStateRaw, newStateRaw) =>
             // что нашёл владелец, проверяя деф под твинком.
             await voiceRoomOutside (server, oldState, newState).catch (console.error);
         }
-    }
-});
+}
 
 const POLL_PERIOD = 45 * 1000;
 const POLL_RETRY_MS = 8 * 1000;       // v2.261: сеть моргнула -- список участников пробуем ещё раз поскорее,
@@ -11134,6 +11179,74 @@ async function runSelfTest ()
                         const vBad = logChannelVerdict (gLc, mkLc ([P.ViewChannel]));
                         selfCheck ('журнал: проверка лог-канала видит полный доступ и нехватку права писать',
                             vOk.ok === true && vBad.ok === false && /Отправлять сообщения/.test (vBad.text), [vOk, vBad]);
+                    }
+                    {
+                        // v2.299: фоновая очередь у каждого журнала своя
+                        const a = 'bgA_' + Date.now (), b = 'bgB_' + Date.now ();
+                        logBgPush (a, { content: 'A' });
+                        logBgPush (b, { content: 'B' });
+                        const sta = $logBg.get (a), stb = $logBg.get (b);
+                        selfCheck ('журнал: фоновая очередь у каждого канала своя',
+                            !!sta && !!stb && sta !== stb && sta.list.length === 1 && stb.list.length === 1 &&
+                            logBgPending (a) === true && logBgPending ('nope_' + a) === false);
+                        clearTimeout (sta.timer); clearTimeout (stb.timer);
+                        $logBg.delete (a); $logBg.delete (b);
+                    }
+                    {
+                        // v2.299: события одного участника -- по очереди
+                        const ord = [];
+                        const _qk = '__voiceq_' + Date.now ();
+                        const q1 = voiceStateEnqueue (_qk, async () => { await new Promise (res => setTimeout (res, 30)); ord.push (1); });
+                        const q2 = voiceStateEnqueue (_qk, async () => { ord.push (2); });
+                        await Promise.all ([q1, q2]);
+                        selfCheck ('голос: события одного участника обрабатываются по очереди', ord.join (',') === '1,2', ord);
+                    }
+                    {
+                        // v2.299: весь обработчик voiceStateUpdate на синтетике: вход и выключение
+                        // микрофона; снимок берётся сразу, строки идут в журнал при log_voice_events
+                        const prevCfgH = SERVERS[SRV];
+                        const prevDbH = $db[SRV];
+                        const prevGuildH = client.guilds.cache.get (SRV);
+                        const logIdH = 'logv_' + Date.now ();
+                        const journal = [];
+                        const memberH = { id: 'u1', partial: false, nickname: '',
+                            user: { id: 'u1', username: 'u1', bot: false }, roles: { cache: new Map () } };
+                        const roomH = { id: 'vroom_sv', name: 'Зал', type: ChannelType.GuildVoice, guild: null, parentId: null,
+                            permissionOverwrites: { cache: new Collection (), edit: async () => {} } };
+                        const guildH = { id: SRV, channels: { cache: new Collection ([['vroom_sv', roomH]]), fetch: async () => null },
+                            members: { cache: new Collection ([['u1', memberH]]), me: null,
+                                fetch: async () => memberH, kick: async () => {} },
+                            voiceStates: { cache: new Collection () } };
+                        roomH.guild = guildH;
+                        SERVERS[SRV] = { name: 'selftest', allow: true, tag: '', log_channel: logIdH, log_voice_events: true };
+                        $db[SRV] = { lobbies: { get: async () => undefined, iterator: async function* () {} } };
+                        client.guilds.cache.set (SRV, guildH);
+                        client.channels.cache.set (logIdH, { id: logIdH, name: 'журнал', isTextBased: () => true,
+                            send: async payload => { journal.push (String (payload.content || '')); return {}; } });
+                        const mkVoiceRaw = extra => Object.assign ({ id: 'u1', guild: guildH, member: memberH, channelId: null,
+                            serverMute: false, serverDeaf: false, selfMute: false, selfDeaf: false,
+                            streaming: false, selfVideo: false,
+                            setMute: async () => {}, setDeaf: async () => {}, setChannel: async () => {}, kick: async () => {} }, extra || {});
+                        try
+                        {
+                            const newJoin = mkVoiceRaw ({ channelId: roomH.id });
+                            client.emit ('voiceStateUpdate', mkVoiceRaw (), newJoin);
+                            newJoin.channelId = 'changed_later';   // снимок уже сделан в обработчике
+                            client.emit ('voiceStateUpdate', mkVoiceRaw ({ channelId: roomH.id }),
+                                mkVoiceRaw ({ channelId: roomH.id, selfMute: true }));
+                            for (let i = 0; i < 80 && journal.length < 2; i++) await new Promise (res => setTimeout (res, 10));
+                            selfCheck ('голос: обработчик voiceStateUpdate на синтетике пишет строки в журнал при log_voice_events',
+                                journal.length >= 2 && journal[0].includes ('вошёл в голосовой канал «Зал»') &&
+                                journal[1].includes ('выключил микрофон в канале «Зал»'), journal);
+                        }
+                        finally
+                        {
+                            for (let i = 0; i < 80 && $voiceStateChains.size > 0; i++) await new Promise (res => setTimeout (res, 10));
+                            client.channels.cache.delete (logIdH);
+                            if (prevGuildH === undefined) client.guilds.cache.delete (SRV); else client.guilds.cache.set (SRV, prevGuildH);
+                            if (prevDbH === undefined) delete $db[SRV]; else $db[SRV] = prevDbH;
+                            SERVERS[SRV] = prevCfgH;
+                        }
                     }
                     let made = 0;
                     const mOwn = { id: 'u1', partial: false, roles: { cache: new Map ([['r1', {}]]) },
