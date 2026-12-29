@@ -10951,6 +10951,40 @@ async function runSelfTest ()
                     });
                     selfCheck ('кнопка: строка о нажатии идёт до переноса, а не после',
                         ch3 === true && ord.join (',') === 'line,before');
+                    // выход и заход в голосовой: при выходе ничего не снимаем (Discord не даёт, 40032),
+                    // при заходе в комнату без запрета серверный флаг снимается, с запретом -- остаётся
+                    const mkVStub = (room, flags) =>
+                    {
+                        const calls = [];
+                        const member = { id: 'u1', user: { username: 'u1', bot: false } };
+                        const st = Object.assign ({ id: 'u1', member, channel: room, channelId: room ? room.id : null,
+                            serverMute: false, serverDeaf: false,
+                            setMute: async v => { calls.push (['мут', v]); },
+                            setDeaf: async v => { calls.push (['деф', v]); } }, flags || {});
+                        return { st, calls };
+                    };
+                    const roomFree = { id: 'free', name: 'Свободная', guild: null,
+                        permissionOverwrites: { cache: new Map () } };
+                    const roomQuiet = { id: 'quiet', name: 'Тихая', guild: null,
+                        permissionOverwrites: { cache: new Map ([['u1', { type: 1, allow: new PermissionsBitField (),
+                            deny: new PermissionsBitField ([PermissionsBitField.Flags.Speak]) }]]) } };
+                    const leftMuted = mkVStub (null, { serverMute: true, serverDeaf: true });
+                    const joinFree = mkVStub (roomFree, { serverMute: true, serverDeaf: true });
+                    voiceRoomMuteSync (leftMuted.st, joinFree.st);
+                    const joinQuiet = mkVStub (roomQuiet, { serverMute: true, serverDeaf: true });
+                    voiceRoomMuteSync (leftMuted.st, joinQuiet.st);
+                    const leftUnknown = mkVStub (null, { serverMute: null, serverDeaf: null });
+                    const joinFree2 = mkVStub (roomFree, { serverMute: true, serverDeaf: true });
+                    voiceRoomMuteSync (leftUnknown.st, joinFree2.st);
+                    await new Promise (res => setTimeout (res, 30));
+                    selfCheck ('голос: заход в комнату без запрета снимает серверный мут и деф',
+                        joinFree.calls.some (c => c[0] === 'мут' && c[1] === false) &&
+                        joinFree.calls.some (c => c[0] === 'деф' && c[1] === false), joinFree.calls);
+                    selfCheck ('голос: заход в комнату с запретом Speak оставляет серверный мут',
+                        !joinQuiet.calls.some (c => c[0] === 'мут'), joinQuiet.calls);
+                    selfCheck ('голос: старое состояние без данных (null) -- флаг всё равно снимается по новому',
+                        joinFree2.calls.some (c => c[0] === 'мут' && c[1] === false) &&
+                        joinFree2.calls.some (c => c[0] === 'деф' && c[1] === false), joinFree2.calls);
                     let made = 0;
                     const mOwn = { id: 'u1', partial: false, roles: { cache: new Map ([['r1', {}]]) },
                         voice: { channelId: 'ownRoom' }, user: { username: 'u1' } };
