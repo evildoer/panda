@@ -1047,6 +1047,8 @@ if (!BOT_RUN)
 // `node . fixauthors selftest` -- это fixauthors, а не самопроверка.
 const CLI_SELFTEST = !BOT_RUN && cliCmdName === 'selftest' && String (process.argv[2] || '').toLowerCase () === 'selftest';
 const CLI_DOCTOR = !BOT_RUN && cliCmdName === 'doctor';      // doctor только читает: без копий и журнала WAL
+const CLI_CONFIG_CHECK = !BOT_RUN && cliCmdName === 'config' &&
+    process.argv.slice (2).some (_a => /^--check$/i.test (String (_a)));   // v2.297: проверка конфига тоже без копий базы
 const CLI_BUDGET_S = { fixauthors: 600, backup: 300, restore: 300, checkpoint: 300, privacy: 300,
     cache: 300, ytdlp: 300, cookies: 120, voice: 120, nickcheck: 120, stop: 60, obhod: 3600 };
 const CLI_BUDGET_DEFAULT_S = 120;
@@ -2920,7 +2922,8 @@ function startupSummaryBanner (phase)
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
 if (BOT_RUN) startupSummaryBanner ('start');
-if (!CLI_SELFTEST && !CLI_DOCTOR) dbStartupGuard ();
+// v2.297: `node . config --check` тоже только читает: без копий базы и журнала WAL.
+if (!CLI_SELFTEST && !CLI_DOCTOR && !CLI_CONFIG_CHECK) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbOperListOn ())
     {
@@ -4981,48 +4984,110 @@ async function logBgRun ()
         logBgSchedule (sentOne ? 0 : undefined);
     }
 }
+// Очередь отправки на каждый журнал: записи одного канала уходят строго по одной и по порядку.
+// Пока в фоновой очереди есть отложенные записи этого журнала, новая не уходит сразу (иначе она
+// обгонит старые); если фоновая очередь переполнена -- новая пропускается, но тоже не обгоняет.
+const $logSendChain = new Map ();
 function logTo (channelId)
 {
     return {
-        send: async (payload) =>
+        send: (payload) =>
         {
-            if (!channelId) return false;
-            // Пока в очереди есть отложенные записи этого же журнала, новую не шлю сразу: иначе
-            // она обгонит старые и порядок в журнале сервера перепутается.
-            if ($logBgQueue.some (it => String (it.channelId) === String (channelId)) && logBgPush (channelId, payload))
-            {
-                console.error ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
-                return 'queued';
-            }
-            for (let i = 0; ; i++)
-            {
-                try { await logSendOnce (channelId, payload); return true; }
-                catch (e)
-                {
-                    const why = oneLine ((e && e.message) || e);
-                    if (e && e.logNoChannel)
-                    {
-                        console.error ('[log] ' + why + ' -- запись пропущена');
-                        return false;
-                    }
-                    const retry = logRetryable (e);
-                    const next = retry ? LOG_RETRY_DELAYS_MS[i] : undefined;
-                    if (next !== undefined)
-                    {
-                        await logWait (next);
-                        continue;
-                    }
-                    if (retry && logBgPush (channelId, payload))
-                    {
-                        console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
-                        return 'queued';
-                    }
-                    console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
-                    return false;
-                }
-            }
+            if (!channelId) return Promise.resolve (false);
+            const key = String (channelId);
+            const prev = $logSendChain.get (key) || Promise.resolve ();
+            const job = prev.then (() => logSendOrdered (channelId, payload));
+            const tail = job.catch (() => {});
+            $logSendChain.set (key, tail);
+            tail.then (() => { if ($logSendChain.get (key) === tail) $logSendChain.delete (key); });
+            return job;
         },
     };
+}
+async function logSendOrdered (channelId, payload)
+{
+    if ($logBgQueue.some (it => String (it.channelId) === String (channelId)))
+    {
+        if (logBgPush (channelId, payload))
+        {
+            console.error ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
+            return 'queued';
+        }
+        return false;
+    }
+    for (let i = 0; ; i++)
+    {
+        try { await logSendOnce (channelId, payload); return true; }
+        catch (e)
+        {
+            const why = oneLine ((e && e.message) || e);
+            if (e && e.logNoChannel)
+            {
+                console.error ('[log] ' + why + ' -- запись пропущена');
+                return false;
+            }
+            const retry = logRetryable (e);
+            const next = retry ? LOG_RETRY_DELAYS_MS[i] : undefined;
+            if (next !== undefined)
+            {
+                await logWait (next);
+                continue;
+            }
+            if (retry)
+            {
+                if (logBgPush (channelId, payload))
+                {
+                    console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
+                    return 'queued';
+                }
+                return false;
+            }
+            console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
+            return false;
+        }
+    }
+}
+
+// v2.297: одна проверка журнала сервера -- на месте ли канал, текстовый ли он и хватает ли боту прав.
+// Её читают стартовая сводка и /health, чтобы о неписании журнала было видно заранее.
+function logChannelVerdict (guild, ch)
+{
+    if (!ch)
+        return { ok: false, text: 'канал не найден -- журнал сервера не пишется' };
+    const nm = '«' + (ch.name || ch.id || '?') + '»';
+    if (typeof ch.isTextBased === 'function' && !ch.isTextBased ())
+        return { ok: false, text: 'канал ' + nm + ' не текстовый -- журнал сервера не пишется' };
+    const me = guild && guild.members && (guild.members.me || guild.members.cache.get (client.user ? client.user.id : ''));
+    let perms = null;
+    if (me && typeof ch.permissionsFor === 'function')
+    {
+        try { perms = ch.permissionsFor (me); } catch (e) { perms = null; }
+    }
+    if (perms && typeof perms.has === 'function')
+    {
+        const P = PermissionsBitField.Flags;
+        const miss = [];
+        if (!perms.has (P.ViewChannel)) miss.push ('«Просматривать каналы»');
+        if (!perms.has (P.SendMessages)) miss.push ('«Отправлять сообщения»');
+        if (!perms.has (P.EmbedLinks)) miss.push ('«Встраивать ссылки»');
+        if (miss.length)
+            return { ok: false, text: 'канал ' + nm + ': у бота нет прав ' + miss.join (', ') + ' -- журнал сервера не пишется' };
+    }
+    return { ok: true, text: 'канал ' + nm + ' на месте и доступен для записи' };
+}
+async function logChannelState (server)
+{
+    const srv = SERVERS[server];
+    if (!srv || !srv.log_channel)
+        return { ok: false, none: true, text: 'не задан (log_channel пуст) -- записи идут только в консоль и файл лога' };
+    const id = String (srv.log_channel);
+    const guild = client.guilds.cache.get (server);
+    let ch = (guild && guild.channels.cache.get (id)) || client.channels.cache.get (id);
+    if (!ch && guild)
+        ch = await guild.channels.fetch (id).catch (() => null);
+    if (!ch)
+        return { ok: false, text: 'канал ' + id + ' не найден -- журнал сервера не пишется' };
+    return logChannelVerdict (guild, ch);
 }
 
 // v2.284: запись в журнал сервера -- просто факт: человек зашёл в общий канал, с него снят мут и/или деф
@@ -5061,22 +5126,38 @@ function appealLog (server, state, what)
     console.log ('[' + (d()) + '] [voice] ' + uuu (state.member) + ' зашёл в общий канал «' + state.channel.name + '» — снято: ' + done);
 }
 
+// v2.297: голосовая строка -- в консоль и (если у сервера включён log_voice_events) тем же текстом
+// в журнал сервера (log_channel). По умолчанию ключ выключен: журнал сервера не засоряется переходами.
+function voiceLogLine (server, text)
+{
+    console.log ('[' + (d()) + '] [voice] ' + text);
+    try
+    {
+        const srv = server && SERVERS[server];
+        if (!srv || srv.log_voice_events !== true || !srv.log_channel) return;
+        logTo (srv.log_channel).send ({ content: text + ' · ' + d (), allowedMentions: { parse: [] } }).catch (() => { });
+    }
+    catch (e) { }
+}
+
 function logAction (guild, action, targetId, text)
 {
+    const server = guild && guild.id;
     setTimeout (() =>
     {
         auditWho (guild, action, targetId, 20000)
-        .then (who => console.log ('[' + (d()) + '] [voice] ' + (who ? whoText (who) : 'кто-то ') + text))
-        .catch (() => console.log ('[' + (d()) + '] [voice] кто-то ' + text));
+        .then (who => voiceLogLine (server, (who ? whoText (who) : 'кто-то ') + text))
+        .catch (() => voiceLogLine (server, 'кто-то ' + text));
     }, 700);
 }
 
 function byWhom (guild, action, text)
 {
+    const server = guild && guild.id;
     setTimeout (() =>
     {
         auditWho (guild, action, null, 12000)
-        .then (who => { if (who) console.log ('[' + (d()) + '] [voice] ' + whoText (who) + text); })
+        .then (who => { if (who) voiceLogLine (server, whoText (who) + text); })
         .catch (() => {});
     }, 1500);
 }
@@ -5086,29 +5167,30 @@ function logVoiceEvent (oldState, newState)
     try
     {
         if (!newState.member || newState.member.user.bot) return;
+        const server = newState.guild && newState.guild.id;
         let who = uuu (newState.member);
         let nm = (st) => (st && st.channel) ? ('«' + st.channel.name + '»') : ('[канал ' + ((st && st.channelId) || '?') + ']');
         let cur = newState.channel ? newState : oldState;
         let o = oldState.channelId, n = newState.channelId;
-        if      (!o && n)           console.log ('[' + (d()) + '] [voice] ' + who + ' вошёл в голосовой канал ' + nm (newState));
+        if      (!o && n)           voiceLogLine (server, who + ' вошёл в голосовой канал ' + nm (newState));
         else if (o && !n)
         {
-            console.log ('[' + (d()) + '] [voice] ' + who + ' вышел из голосового канала ' + nm (oldState));
+            voiceLogLine (server, who + ' вышел из голосового канала ' + nm (oldState));
             byWhom (newState.guild, AuditLogEvent.MemberDisconnect, 'выкинул ' + who + ' из голосового канала ' + nm (oldState));
         }
         else if (o && n && o !== n)
         {
-            console.log ('[' + (d()) + '] [voice] ' + who + ' перешёл из канала ' + nm (oldState) + ' в канал ' + nm (newState));
+            voiceLogLine (server, who + ' перешёл из канала ' + nm (oldState) + ' в канал ' + nm (newState));
             byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
         }
         if (oldState.selfMute  !== newState.selfMute)
-            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
+            voiceLogLine (server, who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
         if (oldState.selfDeaf  !== newState.selfDeaf)
-            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfDeaf  ? ' выключил наушники' : ' включил наушники') + ' в канале ' + nm (cur));
+            voiceLogLine (server, who + (newState.selfDeaf  ? ' выключил наушники' : ' включил наушники') + ' в канале ' + nm (cur));
         if (oldState.selfStream !== newState.selfStream && newState.selfStream)
-            console.log ('[' + (d()) + '] [voice] ' + who + ' включил стрим в канале ' + nm (cur));
+            voiceLogLine (server, who + ' включил стрим в канале ' + nm (cur));
         if (oldState.selfVideo  !== newState.selfVideo  && newState.selfVideo)
-            console.log ('[' + (d()) + '] [voice] ' + who + ' включил камеру в канале ' + nm (cur));
+            voiceLogLine (server, who + ' включил камеру в канале ' + nm (cur));
     }
     catch (e) { console.error ('[voice] ошибка записи в лог: ' + e.message); }
 }
@@ -5568,11 +5650,43 @@ async function voiceRoomRightsEdit (guild, oldChannel, newChannel)
     }
 }
 
-client.on ('voiceStateUpdate', async (oldState, newState) =>
+// v2.297: снимок голосового состояния в самом начале события. discord.js переиспользует объект
+// newState (и его channel -- геттер по кэшу): пока обработчик ждёт сеть или базу, поля уже могут
+// относиться к следующему событию. Снимок хранит значения и методы на момент прихода события.
+function voiceStateSnap (st)
 {
-    const server = newState.guild.id;
+    if (!st) return null;
+    const guild = st.guild || null;
+    const chId = st.channelId || null;
+    const ch = chId ? (((guild && guild.channels && guild.channels.cache.get (chId)) || st.channel) || null) : null;
+    const snap =
+    {
+        id: st.id,
+        guild: guild,
+        member: st.member,
+        channelId: chId,
+        channel: ch,
+        serverMute: st.serverMute,
+        serverDeaf: st.serverDeaf,
+        selfMute: st.selfMute,
+        selfDeaf: st.selfDeaf,
+        selfStream: st.selfStream,
+        selfVideo: st.selfVideo,
+    };
+    snap.setMute = v => st.setMute (v);
+    snap.setDeaf = v => st.setDeaf (v);
+    snap.setChannel = (c, r) => st.setChannel (c, r);
+    snap.kick = () => st.kick ();
+    return snap;
+}
+
+client.on ('voiceStateUpdate', async (oldStateRaw, newStateRaw) =>
+{
+    const server = newStateRaw.guild.id;
     if (server in SERVERS && SERVERS[server].allow)
     {
+        const oldState = voiceStateSnap (oldStateRaw);
+        const newState = voiceStateSnap (newStateRaw);
         logVoiceEvent (oldState, newState);
         if (newState.id === client.user.id)
         {
@@ -7408,7 +7522,7 @@ function configSanityIssues ()
             out.push ('сервер ' + nm + ': allow = ' + JSON.stringify (s.allow) + ': ожидается true или false (без кавычек) -- ' +
                 'такое значение считаю ВЫКЛЮЧЕННЫМ: экземпляр не обслуживается');
         boolKeys (s, 'сервер ' + nm, ['welcome_prefix', 'save_roles', 'role_for_manage_toggle',
-                                      'channel_rights_dm_toggle',
+                                      'channel_rights_dm_toggle', 'log_voice_events',
                                       'show_owner_hoster', 'show_owner_server', 'onLeaveBanRealy', 'onEnterBanRealy']);
         if (idOk (s.welcome_message) && !idOk (s.welcome_channel))
             out.push ('сервер ' + nm + ': welcome_message задан, а welcome_channel пуст/неверен -- ' +
@@ -7776,7 +7890,7 @@ const CONFIG_ORDER = {
     ],
     SERVER: [
         ['allow'],
-        ['name', 'log_channel', 'pipe_channel_source', 'pipe_channel_target', 'channel_common', 'deaf_exempt'],
+        ['name', 'log_channel', 'log_voice_events', 'pipe_channel_source', 'pipe_channel_target', 'channel_common', 'deaf_exempt'],
         ['role_admin', 'role_moder', 'role_dj'],
         ['tag_add', 'tag'],
         ['role_for_manage', 'role_for_manage_toggle', 'channel_rights_dm_toggle',
@@ -7970,7 +8084,7 @@ const TOKEN_APP_ID = tokenAppId (TOKEN);
 const APP_ID_FOR_REGISTER = TOKEN_APP_ID || CONFIG_APP_ID || null;
 const APP_ID_MISMATCH = !!(CONFIG_APP_ID && TOKEN_APP_ID && CONFIG_APP_ID !== TOKEN_APP_ID);
 
-const SERVER_TUNED_KEYS = ['name', 'log_channel', 'pipe_channel_source', 'pipe_channel_target',
+const SERVER_TUNED_KEYS = ['name', 'log_channel', 'log_voice_events', 'pipe_channel_source', 'pipe_channel_target',
     'channel_common', 'deaf_exempt', 'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_manage_toggle',
     'channel_rights_dm_toggle', 'role_for_no_speak', 'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat',
     'welcome_channel', 'welcome_message', 'welcome_public_channel', 'owner_server',
@@ -8022,10 +8136,18 @@ async function checkConfigChannels (server)
         if (!ch)
         {
             console.error ('[config] ' + key + ' = ' + id + ': канала нет -- исправь config.json и ПЕРЕЗАПУСТИ бота');
+            if (key === 'log_channel')
+                console.error ('[config] журнал сервера: канал ' + id + ' не найден -- журнал сервера не пишется');
             continue;
         }
         if (key === 'channel_common' && !ch.isVoiceBased ())
             console.error ('[config] ' + key + ' = ' + id + ' («' + ch.name + '»): не голосовой канал');
+        if (key === 'log_channel')
+        {
+            const lv = logChannelVerdict (guild, ch);
+            if (lv.ok) console.log ('[' + (d()) + '] [config] журнал сервера: ' + lv.text);
+            else console.error ('[config] журнал сервера: ' + lv.text);
+        }
     }
     // deaf_exempt (каналы, где деф не переношу) -- ПРОСТО опция, и проверить её тут нечего: имя сверяется
     // в момент события по id ИЛИ по имени канала, а без такого канала она просто никого не освобождает --
@@ -10985,6 +11107,44 @@ async function runSelfTest ()
                     selfCheck ('голос: старое состояние без данных (null) -- флаг всё равно снимается по новому',
                         joinFree2.calls.some (c => c[0] === 'мут' && c[1] === false) &&
                         joinFree2.calls.some (c => c[0] === 'деф' && c[1] === false), joinFree2.calls);
+                    {
+                        // v2.297: снимок голосового состояния в начале обработчика
+                        const gSn = { id: 'gsnap', channels: { cache: new Map ([['c1', { id: 'c1', name: 'Зал' }]]) } };
+                        const raw = { id: 'u1', guild: gSn, member: { id: 'u1' }, channelId: 'c1', serverMute: false, serverDeaf: true,
+                            selfMute: false, selfDeaf: false, selfStream: false, selfVideo: false,
+                            setMute: async () => {}, setDeaf: async () => {}, setChannel: async () => {}, kick: async () => {} };
+                        const sn = voiceStateSnap (raw);
+                        raw.channelId = 'c2'; raw.serverMute = true; gSn.channels.cache.delete ('c1');
+                        selfCheck ('голос: снимок состояния не меняется, когда сырое событие уже переиспользовано',
+                            sn.channelId === 'c1' && !!sn.channel && sn.channel.name === 'Зал' &&
+                            sn.serverMute === false && sn.serverDeaf === true);
+                    }
+                    {
+                        // v2.297: записи в один журнал уходят по очереди и не обгоняют друг друга
+                        const id = 'logorder_' + Date.now ();
+                        const sent = [];
+                        client.channels.cache.set (id, { id, send: async payload =>
+                        {
+                            if (payload.content === 'A') await new Promise (res => setTimeout (res, 40));
+                            sent.push (payload.content);
+                            return {};
+                        } });
+                        await Promise.all ([logTo (id).send ({ content: 'A' }), logTo (id).send ({ content: 'B' })]);
+                        client.channels.cache.delete (id);
+                        selfCheck ('журнал: две записи в один канал уходят строго по очереди (медленная первая не обгоняется)',
+                            sent.join (',') === 'A,B', sent);
+                    }
+                    {
+                        // v2.297: проверка лог-канала -- права есть / не хватает права писать
+                        const P = PermissionsBitField.Flags;
+                        const mkLc = list => ({ id: 'lc1', name: 'журнал', isTextBased: () => true,
+                            permissionsFor: () => new PermissionsBitField (list) });
+                        const gLc = { members: { me: {} } };
+                        const vOk = logChannelVerdict (gLc, mkLc ([P.ViewChannel, P.SendMessages, P.EmbedLinks]));
+                        const vBad = logChannelVerdict (gLc, mkLc ([P.ViewChannel]));
+                        selfCheck ('журнал: проверка лог-канала видит полный доступ и нехватку права писать',
+                            vOk.ok === true && vBad.ok === false && /Отправлять сообщения/.test (vBad.text), [vOk, vBad]);
+                    }
                     let made = 0;
                     const mOwn = { id: 'u1', partial: false, roles: { cache: new Map ([['r1', {}]]) },
                         voice: { channelId: 'ownRoom' }, user: { username: 'u1' } };
@@ -15819,6 +15979,10 @@ function configCli ()
                 : ' -- НЕ ОБСЛУЖИВАЕТСЯ: нет ключа "allow" (поставь "allow": true)')));
         row ('allow', YN (on), has ('allow') ? 'config.json' : 'в файле нет -- экземпляр не обслуживается');
         row ('name', orDash (s.name), has ('name') ? 'config.json' : '-- (в файле нет)');
+        row ('log_voice_events (голосовые события в журнал)', s.log_voice_events === true
+                ? 'да -- вход/выход/переход и микрофон/наушники дублируются в log_channel'
+                : 'нет -- голосовые события только в консоль и файл лога',
+            has ('log_voice_events') ? 'config.json' : 'по умолчанию (нет)');
         for (const k of ['log_channel', 'pipe_channel_source', 'pipe_channel_target', 'channel_common',
                          'role_admin', 'role_moder', 'role_dj', 'role_for_manage', 'role_for_no_speak',
                          'role_for_no_stream', 'role_for_no_media', 'role_for_no_chat',
@@ -22450,6 +22614,11 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
         lines.push (/^  /.test (l) ? l : '• ' + l);
     lines.push ('• ' + voiceWatchLine (vlog.watch));
     lines.push ('• ' + gwHealthLine ());
+    if (guildId && SERVERS[guildId])
+    {
+        const lc = await logChannelState (guildId);
+        lines.push ('• 📝 Журнал сервера (log_channel): ' + lc.text);
+    }
     {
         const dcLine = discordOutageLine ();
         if (dcLine) lines.push ('• 📡 ' + dcLine);
