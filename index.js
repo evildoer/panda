@@ -4011,12 +4011,12 @@ async function moveToVoice (state, channel_id, reason)
     }
     if (typeof target.isVoiceBased !== 'function' || !target.isVoiceBased ())
     {
-        console.error ('[voice] перенос ' + who + ': канал "' + target.name + '" не голосовой (type=' + target.type + ')');
+        console.error ('[voice] перенос ' + who + ': канал «' + target.name + '» не голосовой (type=' + target.type + ')');
         return false;
     }
     let ok = true;
     await state.setChannel (target, reason)
-        .catch (e => { ok = false; console.error ('[voice] перенос ' + who + ' в "' + target.name + '": ' + e.message); });
+        .catch (e => { ok = false; console.error ('[voice] перенос ' + who + ' в «' + target.name + '»: ' + e.message); });
     return ok;
 }
 
@@ -4133,9 +4133,9 @@ async function catchUpOwnerRights (server, member = null, onlyChannel = null, op
                     : (patch.ManageRoles === null || patch.MoveMembers === null)
                         ? 'снял лишние ManageRoles и MoveMembers'
                         : 'добавил MuteMembers и DeafenMembers';
-                console.log ('[' + (d()) + '] [owner] догнал права: ' + who + ' в «' + code (cc (ch)) + '» -- ' + what);
+                console.log ('[' + (d()) + '] [owner] ' + who + ' догнал права в канале «' + ch.name + '» -- ' + what);
             }
-            catch (e) { console.error ('[owner] догнать права в «' + ch.name + '» не вышло: ' + e.message); }
+            catch (e) { console.error ('[owner] догнать права в канале «' + ch.name + '» не вышло: ' + e.message); }
         }
     }
     return fixed;
@@ -4608,7 +4608,7 @@ client.on ('channelCreate', async (newChannel) =>
         const server = guild.id;
         if (server in SERVERS && SERVERS[server].allow)
         {
-            console.log ('[' + (d()) + '] [channel] создан ' + (newChannel.parent ? '«' + newChannel.parent.name + '» / ' : '') + '«' + newChannel.name + '»');
+            console.log ('[' + (d()) + '] [channel] создан канал «' + newChannel.name + '» ' + (newChannel.parent ? 'в категории «' + newChannel.parent.name + '»' : 'в корне'));
             if (newChannel.type === ChannelType.GuildVoice)
             {
 var bitrate = 64;
@@ -4655,14 +4655,14 @@ client.on ('channelDelete', async (channel) =>
 {
     const server = channel.guild ? channel.guild.id : '';
     if (!(server in SERVERS && SERVERS[server].allow)) return;
-    console.log ('[' + (d()) + '] [channel] удалён ' + (channel.parent ? '«' + channel.parent.name + '» / ' : '') + '«' + channel.name + '»');
+    console.log ('[' + (d()) + '] [channel] удалён канал «' + channel.name + '» ' + (channel.parent ? 'в категории «' + channel.parent.name + '»' : 'в корне'));
     if (channel.type === ChannelType.GuildVoice && SERVERS[server].log_channel)
     {
         const owners = await ownersOf (channel).catch (() => new Map ());
         for (const owner of owners.values ())
         {
             logChannelOwnerRights (server, channel, owner, true, true);
-            console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» (удаление канала)');
+            console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' лишился прав в канале «' + channel.name + '» -- канал удалён');
         }
     }
 });
@@ -4707,7 +4707,7 @@ client.on ('channelUpdate', async (oldChannel, newChannel) =>
                     )
                     .catch (console.error);
                 }
-                console.log ('[' + (d()) + '] [channel] канал ' + oldChannel.name + ' переименован в ' + newChannel.name);
+                console.log ('[' + (d()) + '] [channel] канал «' + oldChannel.name + '» переименован в «' + newChannel.name + '»');
             }
             let all = new Map([...newChannel.members, ...owners, ...oldOwners]);
             for (let [id, member] of all)
@@ -7221,7 +7221,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
     if (!created) return;
     personalRoomFreshMark (created.id);
-    console.log ('[' + (d()) + '] [room] создал ' + created.name + ' для ' + uuu (member));
+    console.log ('[' + (d()) + '] [room] создал комнату «' + created.name + '» для ' + uuu (member));
     // запоминаю свою комнату в базе -- уборка трогает только такие каналы
     try
     {
@@ -7233,7 +7233,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
             .catch (e =>
             {
                 if (personalRoomGone (e))
-                    console.log ('[' + (d()) + '] [room] в «' + created.name + '» переводить не стал: канал уже удалён или человек вышел из голоса');
+                    console.log ('[' + (d()) + '] [room] в комнате «' + created.name + '» переводить не стал: канал уже удалён или человек вышел из голоса');
                 else
                     console.error ('[' + (d()) + '] [room] ошибка перевода: ' + oneLine ((e && e.message) || e));
             });
@@ -7287,7 +7287,7 @@ async function personalRoomSweep (server)
                 // сразу убираем из кэша, не ждя события удаления от Discord: иначе
                 // personalRoomCreate ещё увидит старую комнату и не создаст новую.
                 if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
-                console.log ('[' + (d()) + '] [room] удалил пустой ' + roomName);
+                console.log ('[' + (d()) + '] [room] удалил пустую комнату «' + roomName + '»');
                 await db (server, 'personalRooms', id, null).catch (() => {});
             })
             .catch (async e =>
@@ -7296,7 +7296,7 @@ async function personalRoomSweep (server)
                 {
                     if (guild.channels.cache.get (id)) guild.channels.cache.delete (id);
                     await db (server, 'personalRooms', id, null).catch (() => {});
-                    console.log ('[' + (d()) + '] [room] «' + roomName + '» уже удалена -- убрал запись');
+                    console.log ('[' + (d()) + '] [room] комната «' + roomName + '» уже удалена -- убрал запись');
                     return;
                 }
                 console.error ('[' + (d()) + '] [room] ошибка удаления: ' + oneLine ((e && e.message) || e));
@@ -8051,7 +8051,7 @@ async function checkConfigChannels (server)
             continue;
         }
         if (key === 'channel_common' && !ch.isVoiceBased ())
-            console.error ('[config] ' + key + ' = ' + id + ' ("' + ch.name + '"): не голосовой канал');
+            console.error ('[config] ' + key + ' = ' + id + ' («' + ch.name + '»): не голосовой канал');
     }
     // deaf_exempt (каналы, где деф не переношу) -- ПРОСТО опция, и проверить её тут нечего: имя сверяется
     // в момент события по id ИЛИ по имени канала, а без такого канала она просто никого не освобождает --
