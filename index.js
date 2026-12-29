@@ -5087,7 +5087,8 @@ function logVoiceEvent (oldState, newState)
     {
         if (!newState.member || newState.member.user.bot) return;
         let who = uuu (newState.member);
-        let nm = (st) => st.channel ? ('«' + st.channel.name + '»') : ('[канал ' + st.channelId + ']');
+        let nm = (st) => (st && st.channel) ? ('«' + st.channel.name + '»') : ('[канал ' + ((st && st.channelId) || '?') + ']');
+        let cur = newState.channel ? newState : oldState;
         let o = oldState.channelId, n = newState.channelId;
         if      (!o && n)           console.log ('[' + (d()) + '] [voice] ' + who + ' вошёл в голосовой канал ' + nm (newState));
         else if (o && !n)
@@ -5101,13 +5102,13 @@ function logVoiceEvent (oldState, newState)
             byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
         }
         if (oldState.selfMute  !== newState.selfMute)
-            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (newState));
+            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
         if (oldState.selfDeaf  !== newState.selfDeaf)
-            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfDeaf  ? ' выключил наушники' : ' включил наушники') + ' в канале ' + nm (newState));
+            console.log ('[' + (d()) + '] [voice] ' + who + (newState.selfDeaf  ? ' выключил наушники' : ' включил наушники') + ' в канале ' + nm (cur));
         if (oldState.selfStream !== newState.selfStream && newState.selfStream)
-            console.log ('[' + (d()) + '] [voice] ' + who + ' включил стрим в канале ' + nm (newState));
+            console.log ('[' + (d()) + '] [voice] ' + who + ' включил стрим в канале ' + nm (cur));
         if (oldState.selfVideo  !== newState.selfVideo  && newState.selfVideo)
-            console.log ('[' + (d()) + '] [voice] ' + who + ' включил камеру в канале ' + nm (newState));
+            console.log ('[' + (d()) + '] [voice] ' + who + ' включил камеру в канале ' + nm (cur));
     }
     catch (e) { console.error ('[voice] ошибка записи в лог: ' + e.message); }
 }
@@ -5275,15 +5276,15 @@ async function voiceRoomDeny (room, uid, r, on)
     }
     catch (e)
     {
-        console.error ('[voice] ' + r.kind + ' по комнате: не смог ' + (on ? 'поставить' : 'снять') + ' запрет в «' +
-            code (room.name) + '» (' + oneLine (e && e.message) + ') -- ограничение комнаты осталось');
+        console.error ('[voice] ' + r.kind + ' по комнате: не смог ' + (on ? 'поставить' : 'снять') + ' запрет в ' +
+            voiceRoomName (room) + ' (' + oneLine (e && e.message) + ') -- ограничение комнаты осталось');
         return false;
     }
 }
 
 // Единственное место, где о муте/дефе узнают человек и staff: письмо в личку, запись в журнал сервера
 // и строка-итог в живом логе (v2.263): что получилось с правами комнаты, журналом сервера и письмом.
-// Для нажатия кнопки строка о самом действии печатается сразу (voiceRoomSync, без имени), а имя
+// Для нажатия кнопки строка о самом действии печатается сразу (opt.line, без имени), а имя
 // нажавшего приходит следом, в этой строке-итоге: так порядок в логе совпадает с порядком событий.
 async function voiceRoomTell (source, state, r, on, room, o)
 {
@@ -5307,22 +5308,8 @@ async function voiceRoomTell (source, state, r, on, room, o)
         const dmOff = !!src.dmToggle && !channelRightsDmOn (room.guild.id);
         const server = room.guild.id;
         const log_channel = SERVERS[server] ? (SERVERS[server].log_channel || '') : '';
-        const roomName = '«' + code (room.name) + '»';
+        const roomName = voiceRoomName (room);
         const results = [];
-        // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ищем в фоне, пока идут журнал и ЛС:
-        // строка о самом нажатии уже напечатана сразу (voiceRoomSync), итог с именем -- в конце.
-        let actorP = null;
-        if (source === 'кнопка' && src.audit && typeof room.guild.fetchAuditLogs === 'function')
-            actorP = (async () =>
-            {
-                for (let i = 0; i < 3; i++)
-                {
-                    if (i) await new Promise (res => setTimeout (res, 800));
-                    const a = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
-                    if (a) return a;
-                }
-                return null;
-            }) ();
         if (source === 'кнопка')
             results.push ('права комнаты: ок');
         if (log_channel)
@@ -5374,8 +5361,17 @@ async function voiceRoomTell (source, state, r, on, room, o)
         let head;
         if (source === 'кнопка')
         {
-            const actor = actorP ? await actorP : null;
-            head = actor ? 'нажал ' + whoText (actor) : 'имя нажавшего не выяснил (в журнале аудита не нашлось)';
+            // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ждём его до ~2 с.
+            let actor = null;
+            if (src.audit && typeof room.guild.fetchAuditLogs === 'function')
+            {
+                for (let i = 0; i < 3 && !actor; i++)
+                {
+                    if (i) await new Promise (res => setTimeout (res, 800));
+                    actor = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
+                }
+            }
+            head = actor ? 'нажал ' + whoText (actor).trim () : 'имя нажавшего не выяснил (в журнале аудита не нашлось)';
         }
         else
             head = r.kind + ' по комнате: ' + uuu (member) + ' в ' + roomName;
@@ -5417,14 +5413,6 @@ async function voiceRoomSync (source, state, r, on, room, o)
         else
         {
             if (!!state[r.cur] !== !!on) { await state[r.set] (on); changed = true; }
-        }
-        // Строка о нажатии кнопки -- сразу, до переноса и без ожидания журнала аудита: так порядок в логе
-        // совпадает с порядком событий. Имя нажавшего придёт следом, в строке-итоге (voiceRoomTell).
-        if (changed && source === 'кнопка' && target && target.guild)
-        {
-            const who = (state.member && state.member.user) ? uuu (state.member) : u (state.id);
-            console.log ('[' + (d()) + '] [voice] кто-то ' + (on ? 'поставил ' : 'снял ') + r.kind + ' ' + who +
-                ' в комнате «' + code (target.name) + '»');
         }
         if (changed && typeof opt.line === 'function') await opt.line (target);
         if (changed && typeof opt.beforeTell === 'function') await opt.beforeTell (target);
@@ -5526,8 +5514,8 @@ async function voiceRoomOutside (server, oldState, newState)
         }
         await voiceRoomSync ('вне голосового', newState, r, false, null,
         {
-            line: room => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + uuu (newState.member) + ' в «' +
-                code (room.name) + '» ' + r.done + ' -- ограничения по комнатам у него нет (снял, пока он был вне голосового)'),
+            line: room => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + uuu (newState.member) + ' в ' +
+                voiceRoomName (room) + ' ' + r.done + ' -- ограничения по комнатам у него нет (снял, пока он был вне голосового)'),
         });
     }
 }
@@ -5591,8 +5579,8 @@ async function voiceRoomRightsEdit (guild, oldChannel, newChannel)
             const who = seen ? uuu (seen) : u (uid);
             await voiceRoomSync ('права канала (вне комнаты)', { id: uid, guild }, r, on, newChannel,
             {
-                line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' в «' +
-                    code (newChannel.name) + '» -- ограничение ' + (on ? 'выдано' : 'снято') + ' правкой прав канала, а его самого в комнате нет' +
+                line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' в ' +
+                    voiceRoomName (newChannel) + ' -- ограничение ' + (on ? 'выдано' : 'снято') + ' правкой прав канала, а его самого в комнате нет' +
                     (on ? ': серверный ' + r.kind + ' пока не трогаю' : '')),
             }).catch (console.error);
         }
@@ -5731,8 +5719,8 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
                         if (skipDeaf.some (x => x === newState.channel.id || x === newState.channel.name)) continue;
                         if (_botMember)
                         {
-                            console.log ('[' + (d()) + '] [voice] деф боту ' + uuu (newState.member) + ' в «' +
-                                code (newState.channel.name) + '»: запомнил, но запрет Connect ботам не пишу' + ' (в общий канал не переношу)');
+                            console.log ('[' + (d()) + '] [voice] деф боту ' + uuu (newState.member) + ' в ' +
+                                voiceRoomName (newState.channel) + ': запомнил, но запрет Connect ботам не пишу' + ' (в общий канал не переношу)');
                             logAction (newState.guild, AuditLogEvent.MemberUpdate, newState.id,
                                 'поставил деф ' + uuu (newState.member) + ' в комнате «' + newState.channel.name + '»');
                             continue;
@@ -5741,6 +5729,10 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
                     await voiceRoomSync ('кнопка', newState, r, grant, newState.channel,
                     {
                         owners: owners,
+                        // строка о нажатии -- сразу, до переноса и без ожидания журнала аудита; имя нажавшего
+                        // придёт следом, в строке-итоге voiceRoomTell
+                        line: () => console.log ('[' + (d()) + '] [voice] кто-то ' + (grant ? 'поставил ' : 'снял ') + r.kind + ' ' +
+                            (newState.member ? uuu (newState.member) : u (newState.id)) + ' в комнате ' + voiceRoomName (newState.channel)),
                         // деф выкидывает человека из комнаты: сперва запрет в правах, потом перенос в общий канал
                         // (или кик), и только затем письмо и записи -- порядок как был
                         beforeTell: (r.kind === 'деф' && grant) ? async () =>
@@ -10982,6 +10974,15 @@ async function runSelfTest ()
                     const ch2 = await voiceRoomSync ('кнопка', mkState (), rDeaf, false, off2.room, { owners: new Map () });
                     selfCheck ('деф: снятие кнопкой снимает запрет Connect ровно одним действием',
                         ch2 === true && off2.edits.length === 1 && off2.edits[0][0] === 'u1' && off2.edits[0][1].Connect === null);
+                    const ordRoom = { id: 'uord', name: 'комната', guild: null,
+                        permissionOverwrites: { cache: new Map (), edit: async () => {} } };
+                    const ord = [];
+                    const ch3 = await voiceRoomSync ('кнопка', mkState (), rDeaf, true, ordRoom, {
+                        line: () => ord.push ('line'),
+                        beforeTell: async () => { ord.push ('before'); },
+                    });
+                    selfCheck ('кнопка: строка о нажатии идёт до переноса, а не после',
+                        ch3 === true && ord.join (',') === 'line,before');
                     let made = 0;
                     const mOwn = { id: 'u1', partial: false, roles: { cache: new Map ([['r1', {}]]) },
                         voice: { channelId: 'ownRoom' }, user: { username: 'u1' } };
