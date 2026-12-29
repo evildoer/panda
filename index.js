@@ -882,7 +882,7 @@ process.on ('exit', code =>
 
 const crypto = require ('crypto');
 
-const CONSOLE_CMDS = ['help', 'config', 'dump', 'net', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'nickcheck', 'obhod', 'stop', 'start', 'restart'];
+const CONSOLE_CMDS = ['help', 'config', 'dump', 'net', 'doctor', 'selftest', 'files', 'cache', 'privacy', 'backup', 'compact', 'checkpoint', 'backups', 'restore', 'clearstatus', 'fixauthors', 'cookies', 'ytdlp', 'voice', 'nickcheck', 'obhod', 'stop', 'start', 'restart'];
 const CONSOLE_HELP =
 [
     ['node .',                    'запустить бота и смотреть живой лог (Ctrl+C -- выйти); бот уже играет -- возьму его под присмотр, второго не поднимаю'],
@@ -895,6 +895,7 @@ const CONSOLE_HELP =
     ['node . selftest',           'самопроверка на синтетике (база не трогается, бот не запускается): сетевые книги, права владельца, config.json'],
     ['node . config',             'чем бот РЕАЛЬНО работает (значения и откуда взяты) и правка config.json к виду эталона (значения не меняются; бот не запускается)'],
     ['node . config --check',     'проверить config.json до запуска: синтаксис (строка и столбец ошибки), значения и шаблоны; файл не меняет, бота не запускает'],
+    ['node . doctor',              'проверка бота одним запуском: Node и зависимости, config.json и токен, базы и копии, yt-dlp и cookie, прокси, история голоса; только чтение, бот не запускается'],
     ['node . files',              'что за каждый файл в папке и что можно удалять'],
     ['node . cache [--clear]',    'кэш музыки: что скачано, сколько занимает, чего ещё не хватает в запасе по очереди, что удалять (--clear -- стереть всё)'],
     ['node . cookies [--save [бр]]', 'cookie для YouTube: что задано и принял ли их YouTube (--save -- собрать файл из браузера: firefox, helium, chrome, edge...)'],
@@ -1045,6 +1046,7 @@ if (!BOT_RUN)
 // v2.220: самопроверка -- только когда она и есть первая команда (`node . selftest`);
 // `node . fixauthors selftest` -- это fixauthors, а не самопроверка.
 const CLI_SELFTEST = !BOT_RUN && cliCmdName === 'selftest' && String (process.argv[2] || '').toLowerCase () === 'selftest';
+const CLI_DOCTOR = !BOT_RUN && cliCmdName === 'doctor';      // doctor только читает: без копий и журнала WAL
 const CLI_BUDGET_S = { fixauthors: 600, backup: 300, restore: 300, checkpoint: 300, privacy: 300,
     cache: 300, ytdlp: 300, cookies: 120, voice: 120, nickcheck: 120, stop: 60, obhod: 3600 };
 const CLI_BUDGET_DEFAULT_S = 120;
@@ -2329,11 +2331,11 @@ function dbOperName (_srv)
     return _srv + ((SERVERS[_srv] || {}).name ? ' («' + SERVERS[_srv].name + '»)' : '');
 }
 
-function dbIntegrity (_file)
+function dbIntegrity (_file, readOnly = false)
 {
     const _f = require ('fs');
     if (!_f.existsSync (_file)) return { exists: false, ok: true, rows: 0, why: 'файла нет' };
-    if (dbWalSize (_file))      // v2.198: часть свежего может лежать в -wal -- сначала переношу в базу
+    if (!readOnly && dbWalSize (_file))      // v2.198: часть свежего может лежать в -wal -- сначала переношу в базу
     {
         const _cp = dbWalCheckpoint (_file);
         if (!_cp.ok) return { exists: true, ok: false, rows: 0, why: 'журнал WAL не слить: ' + _cp.why };
@@ -2918,7 +2920,7 @@ function startupSummaryBanner (phase)
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
 if (BOT_RUN) startupSummaryBanner ('start');
-if (!CLI_SELFTEST) dbStartupGuard ();
+if (!CLI_SELFTEST && !CLI_DOCTOR) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
     for (const _srv of dbOperListOn ())
     {
@@ -11373,7 +11375,59 @@ async function runSelfTest ()
                     const rnoRole = rnoOw.find (o => o.id === '123456789012345678');
                     selfCheck ('роли-запреты: личная комната получает запрет сразу при создании',
                         !!rnoRole && rnoRole.type === 0 && (rnoRole.deny & bitsBoth.bitfield) === bitsBoth.bitfield, rnoOw);
+                    selfCheck ('роли-запреты: ставится только недостающий запрет',
+                        JSON.stringify (roleNoMissingPatch (new Map ([['r7', { allow: new PermissionsBitField (),
+                            deny: new PermissionsBitField (PermissionsBitField.Flags.Speak) }]]),
+                            'r7', { Speak: false, Stream: false })) === '{"Stream":false}');
+                    selfCheck ('роли-запреты: где запрет уже стоит полностью -- правки нет',
+                        roleNoMissingPatch (new Map ([['r7', { allow: new PermissionsBitField (),
+                            deny: new PermissionsBitField (PermissionsBitField.Flags.Speak | PermissionsBitField.Flags.Stream) }]]),
+                            'r7', { Speak: false, Stream: false }) === null);
+                    {
+                        setSrv ({ allow: true, role_for_no_speak: '123456789012345678' });
+                        const rnoDone = [];
+                        const mkNoCh = (id, type) => ({ id: id, type: type, name: id,
+                            permissionOverwrites: { cache: new Map (),
+                                edit: async (rid, patch) => { rnoDone.push ([id, rid, patch]); } } });
+                        const chVoice = mkNoCh ('cv', ChannelType.GuildVoice);
+                        const chText = mkNoCh ('ct', ChannelType.GuildText);
+                        const prevG = client.guilds.cache.get (SRV);
+                        client.guilds.cache.set (SRV, { id: SRV, channels: { cache: new Map ([['cv', chVoice], ['ct', chText]]) } });
+                        let caught = 0;
+                        try { caught = await roleNoCatchUp (SRV); }
+                        finally
+                        {
+                            if (prevG === undefined) client.guilds.cache.delete (SRV);
+                            else client.guilds.cache.set (SRV, prevG);
+                        }
+                        selfCheck ('роли-запреты: догон ставит запрет только в голосовом канале',
+                            caught === 1 && rnoDone.length === 1 && rnoDone[0][0] === 'cv', rnoDone);
+                    }
                     setSrv ({});
+                }
+                {
+                    selfCheck ('музыка молчит: очередь пуста -- в канале тишина',
+                        musicIdle ({ current: null, seekTrack: null, tracks: [] }) === true);
+                    selfCheck ('музыка не молчит: играет трек',
+                        musicIdle ({ current: {}, seekTrack: null, tracks: [] }) === false);
+                    selfCheck ('музыка не молчит: трек ждёт в очереди',
+                        musicIdle ({ current: null, seekTrack: null, tracks: [{}] }) === false);
+                    selfCheck ('музыка не молчит: место в треке сохранено',
+                        musicIdle ({ current: null, seekTrack: {}, tracks: [] }) === false);
+                }
+                {
+                    const vsLog = {};
+                    voiceStuckApply (vsLog, true, 'медиа-адрес не ответил', 1000);
+                    voiceStuckApply (vsLog, false, 'связь оборвалась', 2000);
+                    selfCheck ('голос: счёт застрявшего входа и тихих пересборок',
+                        vsLog.stuck === 2 && vsLog.stuckQuiet === 1 && vsLog.stuckAt === 2000 &&
+                        vsLog.stuckQuietAt === 1000 && vsLog.stuckWhy === 'связь оборвалась', vsLog);
+                    const vsLine = voiceStuckLine (vsLog, 2000 + 3600000);
+                    selfCheck ('голос: в строке для /health есть число, причина и тихие пересборки',
+                        /2 раза/.test (vsLine) && /тихо/.test (vsLine) && /связь оборвалась/.test (vsLine), vsLine);
+                    const vsLines = netVoiceLines ({ stuck: 1, stuckQuiet: 1, stuckAt: Date.now (), stuckQuietAt: Date.now (), stuckWhy: 'x' });
+                    selfCheck ('голос: netVoiceLines показывает застрявший вход и без обрывов',
+                        vsLines.some (l => /застревал/.test (l)), vsLines);
                 }
                 {
                     // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
@@ -15838,6 +15892,122 @@ if (process.argv.slice (2).some (_a => /^config$/i.test (_a)))
     $cliDone (_code);
 }
 
+// v2.291: `node . doctor` -- одна проверка перед запуском или после обновления: Node и зависимости,
+// config.json и токен, базы и копии, yt-dlp и cookie, прокси, история голоса. Только чтение:
+// файлы не меняются, бот не запускается.
+function doctorVoiceRead ()
+{
+    let DatabaseSync = null;
+    try { ({ DatabaseSync } = require ('node:sqlite')); } catch (e) { }
+    if (!DatabaseSync) return null;
+    let db = null;
+    try
+    {
+        db = new DatabaseSync (dbFileOf (NET_DB), { readOnly: true });
+        const row = db.prepare ('SELECT value FROM keyv WHERE key = ?').get ('netState:voice');
+        if (!row) return null;
+        const j = JSON.parse (dbRawStr (row.value));
+        return (j && typeof j === 'object' && 'value' in j) ? j.value : j;
+    }
+    catch (e) { return null; }
+    finally { try { if (db) db.close (); } catch (e) { } }
+}
+
+async function doctorCli ()
+{
+    $cliOwnScreen ();
+    let errors = 0, warns = 0;
+    const ok = t => console.log ('[doctor]   ок    ' + t);
+    const note = t => console.log ('[doctor]   --    ' + t);
+    const warn = t => { warns++; console.log ('[doctor]   !     ' + t); };
+    const fail = t => { errors++; console.log ('[doctor] ОШИБКА ' + t); };
+    console.log ('[doctor] проверка бота: конфиг, база, сеть, yt-dlp, cookie, голос. Только чтение, бот не запускается.');
+    let hasSqlite = false;
+    try { require ('node:sqlite'); hasSqlite = true; } catch (e) { }
+    if (hasSqlite) ok ('Node ' + process.versions.node + ', встроенный SQLite (node:sqlite) есть');
+    else fail ('Node ' + process.versions.node + ': нет встроенного SQLite (node:sqlite) -- нужен Node 22+ (node.cmd или Node из папки бота)');
+    ok ('зависимости на месте (discord.js)');
+    const issue = configJsonReadIssue ();
+    if (!issue.ok)
+        for (const l of configJsonProblemLines (issue)) fail (l.replace (/^\[config\]\s*/, ''));
+    else
+    {
+        ok ('config.json разобран (строк ' + issue.lines + ', байт ' + issue.bytes + ')');
+        if (!String (TOKEN || '').trim ()) fail ('TOKEN не задан -- бот не запустится');
+        else ok ('токен бота задан');
+        const on = dbServerListOn ();
+        if (!on.length) fail ('нет ни одного сервера с allow: true -- бота некуда пускать');
+        else ok ('рабочих серверов: ' + on.length + ' (' + on.join (', ') + ')');
+        const issues = configSanityIssues ();
+        for (const i of issues) warn (i);
+        if (!issues.length) ok ('замечаний [config] нет');
+        for (const i of configDriftIssues ()) note (i);
+        const tmpl = configTemplateIssues ();
+        for (const i of tmpl.hard) fail (i);
+        for (const i of tmpl.soft) warn (i);
+        if (!tmpl.hard.length && !tmpl.soft.length) ok ('шаблоны и значения -- как в эталоне');
+    }
+    if (hasSqlite)
+        for (const srv of dbOperListOn ())
+        {
+            const nm = dbOperName (srv), file = dbFileOf (srv);
+            const cur = dbIntegrity (file, true);
+            if (!cur.exists) { warn (nm + ': базы пока нет -- создастся при первом запуске'); continue; }
+            if (!cur.ok) { fail (nm + ': база не читается (' + cur.why + ') -- верни из копии: node . restore'); continue; }
+            ok (nm + ': база цела, записей ' + cur.rows);
+            const last = dbBackupLatest (srv);
+            const at = last ? dbBackupStampMs (last.name, srv) : 0;
+            if (at) note (nm + ': последняя копия ' + fmtAgo (Date.now () - at) + ' назад (' + last.name + ')');
+            else note (nm + ': копий пока нет -- первая сделается при запуске');
+        }
+    try
+    {
+        const v = await ytdlpVersionRead ();
+        if (v) ok ('yt-dlp отвечает: версия ' + v + ' (' + YTDLP_PATH + ')');
+        else warn ('yt-dlp не отвечает -- скачивать музыку не выйдет (проверь: node . ytdlp)');
+    }
+    catch (e) { warn ('yt-dlp не запустился: ' + oneLine ((e && e.message) || e)); }
+    if (MUSIC_COOKIES_FILE)
+    {
+        const ck = cookiesFileReport ();
+        if (ck.ok) ok ('cookie для YouTube читаются: строк ' + ck.lines + ' (' + pathMod.basename (MUSIC_COOKIES_FILE) + ')');
+        else fail ('cookie для YouTube не читаются (' + pathMod.basename (MUSIC_COOKIES_FILE) + '): ' + ck.why);
+    }
+    else if (MUSIC_COOKIES_BROWSER)
+        ok ('cookie для YouTube берутся из браузера: ' + MUSIC_COOKIES_BROWSER + ' (проверить: node . cookies)');
+    else note ('cookie для YouTube не заданы -- не ошибка');
+    if (!MUSIC_PROXIES.length) note ('прокси не задан -- YouTube напрямую (DIRECT)');
+    else
+        for (const p of MUSIC_PROXIES)
+        {
+            if (await pingProxy (p, 2500)) ok ('прокси отвечает: ' + p);
+            else warn ('прокси не отвечает: ' + p + ' (бот пробует запасные и прямой путь)');
+        }
+    if (MUSIC_CACHE)
+    {
+        const dir = pathMod.resolve (MUSIC_CACHE_DIR);
+        if (fsMod.existsSync (dir)) ok ('папка кэша музыки на месте: ' + dir);
+        else note ('папки кэша ещё нет -- появится при первом скачивании: ' + dir);
+    }
+    else note ('кэш музыки выключен (MUSIC.cache: false)');
+    const vlog = doctorVoiceRead ();
+    if (!vlog) note ('истории голоса пока нет -- либо всё было ровно, либо бот ещё не работал');
+    else for (const l of netVoiceLines (vlog)) note ('голос: ' + l.trim ());
+    console.log ('[doctor] итог: ' + (errors
+        ? 'ошибок ' + errors + ', замечаний ' + warns + ' -- сначала исправь ошибки'
+        : 'ошибок нет' + (warns ? ', замечаний ' + warns : '') + ' -- можно запускать'));
+    return errors ? 1 : 0;
+}
+
+if (process.argv.slice (2).some (_a => /^doctor$/i.test (_a)))
+    (async () =>
+    {
+        let _code = 1;
+        try { _code = await doctorCli (); }
+        catch (e) { console.log ('[doctor] ошибка: ' + ((e && e.message) || e)); }
+        $cliDone (_code);
+    }) ();
+
 if (process.argv.slice (2).some (_a => /^cache$/i.test (_a)))
 {
     let _code = 0;
@@ -17574,6 +17744,7 @@ function mediaWatchRun (now)
                             'подключение сам -- очередь и место в треке помню.').catch (() => { });
                     }
                 }
+                voiceStuckNote (idle, where);
                 mediaReconnect (g);
             }
             continue;
@@ -21848,7 +22019,7 @@ async function voiceLogLoad ()
         try { val = await db (NET_DB, 'netState', 'voice'); }
         catch (e) { }
         const base = { n: 0, back: 0, kicked: 0, waitMs: 0, tries: 0, net: 0, netBack: 0, netWaitMs: 0, netFromCopy: 0,
-            list: [], watch: [] };
+            stuck: 0, stuckQuiet: 0, stuckAt: 0, stuckQuietAt: 0, stuckWhy: '', list: [], watch: [] };
         voiceLog = (val && typeof val === 'object') ? Object.assign (base, val) : base;
         if (!Array.isArray (voiceLog.list)) voiceLog.list = [];
         if (!Array.isArray (voiceLog.watch)) voiceLog.watch = [];
@@ -21920,6 +22091,35 @@ function voiceWatchNote (what, why)
     }) ();
 }
 
+// Вход в голос застрял (нет Ready): счёт, время и причина -- для /health, чтобы видеть, редкий это сбой
+// или система. quiet -- бот сидел в канале без музыки, пересобирал молча.
+function voiceStuckApply (log, quiet, why, now)
+{
+    log.stuck = (log.stuck || 0) + 1;
+    log.stuckAt = now;
+    log.stuckWhy = String (why || '').slice (0, 160);
+    if (quiet) { log.stuckQuiet = (log.stuckQuiet || 0) + 1; log.stuckQuietAt = now; }
+    return log;
+}
+async function voiceStuckNote (quiet, why)
+{
+    try
+    {
+        voiceStuckApply (await voiceLogLoad (), quiet, why, Date.now ());
+        voiceLogSave ();
+    }
+    catch (e) { }
+}
+function voiceStuckLine (v, now = Date.now ())
+{
+    if (!v || !v.stuck) return '';
+    return 'вход в голос застревал: ' + v.stuck + ' ' + plural (v.stuck, 'раз', 'раза', 'раз') +
+        (v.stuckAt ? ', последний ' + fmtAgo (Math.max (0, now - v.stuckAt)) + ' назад' : '') +
+        (v.stuckWhy ? ' (' + clipWords (v.stuckWhy, 80) + ')' : '') +
+        (v.stuckQuiet ? '; тихо, без музыки: ' + v.stuckQuiet + ' ' + plural (v.stuckQuiet, 'раз', 'раза', 'раз') +
+            (v.stuckQuietAt ? ', последний ' + fmtAgo (Math.max (0, now - v.stuckQuietAt)) + ' назад' : '') : '');
+}
+
 function voiceOutageStart (guildId, why)
 {
     const m = $music[guildId];
@@ -21977,8 +22177,10 @@ function netVoiceLines (voice)
     // строки для `node . net`: обрывы голоса и вставшая из-за сети музыка
     const out = [];
     const v = (voice && typeof voice === 'object') ? voice : null;
-    if (!v || (!v.n && !v.net))
+    if (!v || (!v.n && !v.net && !v.stuck))
         return ['записей пока нет -- либо всё было ровно, либо бот не работал с этой версией'];
+    const stuck = voiceStuckLine (v);
+    if (stuck) out.push (stuck);
     if (v.n)
     {
         const attempted = Math.max (0, v.n - (v.kicked || 0));
