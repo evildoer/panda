@@ -5006,15 +5006,14 @@ function logTo (channelId)
 }
 async function logSendOrdered (channelId, payload)
 {
-    if ($logBgQueue.some (it => String (it.channelId) === String (channelId)))
+    const queueIt = msg =>
     {
-        if (logBgPush (channelId, payload))
-        {
-            console.error ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
-            return 'queued';
-        }
-        return false;
-    }
+        if (!logBgPush (channelId, payload)) return false;
+        console.error (msg);
+        return 'queued';
+    };
+    if ($logBgQueue.some (it => String (it.channelId) === String (channelId)))
+        return queueIt ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
     for (let i = 0; ; i++)
     {
         try { await logSendOnce (channelId, payload); return true; }
@@ -5027,21 +5026,13 @@ async function logSendOrdered (channelId, payload)
                 return false;
             }
             const retry = logRetryable (e);
-            const next = retry ? LOG_RETRY_DELAYS_MS[i] : undefined;
-            if (next !== undefined)
+            if (retry && LOG_RETRY_DELAYS_MS[i] !== undefined)
             {
-                await logWait (next);
+                await logWait (LOG_RETRY_DELAYS_MS[i]);
                 continue;
             }
             if (retry)
-            {
-                if (logBgPush (channelId, payload))
-                {
-                    console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
-                    return 'queued';
-                }
-                return false;
-            }
+                return queueIt ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
             console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
             return false;
         }
@@ -5050,10 +5041,10 @@ async function logSendOrdered (channelId, payload)
 
 // v2.297: одна проверка журнала сервера -- на месте ли канал, текстовый ли он и хватает ли боту прав.
 // Её читают стартовая сводка и /health, чтобы о неписании журнала было видно заранее.
-function logChannelVerdict (guild, ch)
+function logChannelVerdict (guild, ch, id)
 {
     if (!ch)
-        return { ok: false, text: 'канал не найден -- журнал сервера не пишется' };
+        return { ok: false, text: 'канал ' + (id || '?') + ' не найден -- журнал сервера не пишется' };
     const nm = '«' + (ch.name || ch.id || '?') + '»';
     if (typeof ch.isTextBased === 'function' && !ch.isTextBased ())
         return { ok: false, text: 'канал ' + nm + ' не текстовый -- журнал сервера не пишется' };
@@ -5079,15 +5070,13 @@ async function logChannelState (server)
 {
     const srv = SERVERS[server];
     if (!srv || !srv.log_channel)
-        return { ok: false, none: true, text: 'не задан (log_channel пуст) -- записи идут только в консоль и файл лога' };
+        return { ok: false, text: 'не задан (log_channel пуст) -- записи идут только в консоль и файл лога' };
     const id = String (srv.log_channel);
     const guild = client.guilds.cache.get (server);
     let ch = (guild && guild.channels.cache.get (id)) || client.channels.cache.get (id);
     if (!ch && guild)
         ch = await guild.channels.fetch (id).catch (() => null);
-    if (!ch)
-        return { ok: false, text: 'канал ' + id + ' не найден -- журнал сервера не пишется' };
-    return logChannelVerdict (guild, ch);
+    return logChannelVerdict (guild, ch, id);
 }
 
 // v2.284: запись в журнал сервера -- просто факт: человек зашёл в общий канал, с него снят мут и/или деф
@@ -5131,13 +5120,9 @@ function appealLog (server, state, what)
 function voiceLogLine (server, text)
 {
     console.log ('[' + (d()) + '] [voice] ' + text);
-    try
-    {
-        const srv = server && SERVERS[server];
-        if (!srv || srv.log_voice_events !== true || !srv.log_channel) return;
+    const srv = server && SERVERS[server];
+    if (srv && srv.log_voice_events === true && srv.log_channel)
         logTo (srv.log_channel).send ({ content: text + ' · ' + d (), allowedMentions: { parse: [] } }).catch (() => { });
-    }
-    catch (e) { }
 }
 
 function logAction (guild, action, targetId, text)
@@ -5187,7 +5172,7 @@ function logVoiceEvent (oldState, newState)
             voiceLogLine (server, who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
         if (oldState.selfDeaf  !== newState.selfDeaf)
             voiceLogLine (server, who + (newState.selfDeaf  ? ' выключил наушники' : ' включил наушники') + ' в канале ' + nm (cur));
-        if (oldState.selfStream !== newState.selfStream && newState.selfStream)
+        if (oldState.streaming !== newState.streaming && newState.streaming)
             voiceLogLine (server, who + ' включил стрим в канале ' + nm (cur));
         if (oldState.selfVideo  !== newState.selfVideo  && newState.selfVideo)
             voiceLogLine (server, who + ' включил камеру в канале ' + nm (cur));
@@ -5658,7 +5643,7 @@ function voiceStateSnap (st)
     if (!st) return null;
     const guild = st.guild || null;
     const chId = st.channelId || null;
-    const ch = chId ? (((guild && guild.channels && guild.channels.cache.get (chId)) || st.channel) || null) : null;
+    const ch = chId && guild && guild.channels ? (guild.channels.cache.get (chId) || null) : null;
     const snap =
     {
         id: st.id,
@@ -5670,13 +5655,14 @@ function voiceStateSnap (st)
         serverDeaf: st.serverDeaf,
         selfMute: st.selfMute,
         selfDeaf: st.selfDeaf,
-        selfStream: st.selfStream,
+        streaming: st.streaming,
         selfVideo: st.selfVideo,
     };
     snap.setMute = v => st.setMute (v);
     snap.setDeaf = v => st.setDeaf (v);
     snap.setChannel = (c, r) => st.setChannel (c, r);
-    snap.kick = () => st.kick ();
+    // В discord.js v14 у VoiceState нет своего kick: отключает участника guild.members.kick.
+    snap.kick = reason => (typeof st.kick === 'function' ? st.kick (reason) : st.guild.members.kick (st.id, reason));
     return snap;
 }
 
@@ -8135,16 +8121,17 @@ async function checkConfigChannels (server)
         let ch = guild.channels.cache.get (id) || await guild.channels.fetch (id).catch (() => null);
         if (!ch)
         {
-            console.error ('[config] ' + key + ' = ' + id + ': канала нет -- исправь config.json и ПЕРЕЗАПУСТИ бота');
             if (key === 'log_channel')
                 console.error ('[config] журнал сервера: канал ' + id + ' не найден -- журнал сервера не пишется');
+            else
+                console.error ('[config] ' + key + ' = ' + id + ': канала нет -- исправь config.json и ПЕРЕЗАПУСТИ бота');
             continue;
         }
         if (key === 'channel_common' && !ch.isVoiceBased ())
             console.error ('[config] ' + key + ' = ' + id + ' («' + ch.name + '»): не голосовой канал');
         if (key === 'log_channel')
         {
-            const lv = logChannelVerdict (guild, ch);
+            const lv = logChannelVerdict (guild, ch, id);
             if (lv.ok) console.log ('[' + (d()) + '] [config] журнал сервера: ' + lv.text);
             else console.error ('[config] журнал сервера: ' + lv.text);
         }
@@ -11110,14 +11097,17 @@ async function runSelfTest ()
                     {
                         // v2.297: снимок голосового состояния в начале обработчика
                         const gSn = { id: 'gsnap', channels: { cache: new Map ([['c1', { id: 'c1', name: 'Зал' }]]) } };
+                        let kicked = '';
+                        gSn.members = { kick: async id => { kicked = id; } };
                         const raw = { id: 'u1', guild: gSn, member: { id: 'u1' }, channelId: 'c1', serverMute: false, serverDeaf: true,
-                            selfMute: false, selfDeaf: false, selfStream: false, selfVideo: false,
-                            setMute: async () => {}, setDeaf: async () => {}, setChannel: async () => {}, kick: async () => {} };
+                            selfMute: false, selfDeaf: false, streaming: false, selfVideo: false,
+                            setMute: async () => {}, setDeaf: async () => {}, setChannel: async () => {} };
                         const sn = voiceStateSnap (raw);
-                        raw.channelId = 'c2'; raw.serverMute = true; gSn.channels.cache.delete ('c1');
+                        raw.channelId = 'c2'; raw.serverMute = true; raw.streaming = true; gSn.channels.cache.delete ('c1');
+                        await sn.kick ();
                         selfCheck ('голос: снимок состояния не меняется, когда сырое событие уже переиспользовано',
                             sn.channelId === 'c1' && !!sn.channel && sn.channel.name === 'Зал' &&
-                            sn.serverMute === false && sn.serverDeaf === true);
+                            sn.serverMute === false && sn.serverDeaf === true && sn.streaming === false && kicked === 'u1');
                     }
                     {
                         // v2.297: записи в один журнал уходят по очереди и не обгоняют друг друга
