@@ -17226,7 +17226,9 @@ const musicNetTick = setInterval
                 const m = $music[g];
                 if (!m || !m.netWait || m.current) continue;
                 if (m.leaving && m.connection) continue;
-                if (!m.tracks.length && !m.seekTrack) { m.netWait = null; continue; }
+                const idle = !m.tracks.length && !m.seekTrack;
+                // без музыки возвращаюсь, только если бота оставили в канале; вышел сам или ушёл по /leave -- не надо
+                if (idle && (m.leftByUser || !m.savedChannelId)) { m.netWait = null; continue; }
                 if (!m.connection && !m.leftByUser)
                 {
                     const gwReady = (typeof client.ws.status !== 'number' || client.ws.status === 0);
@@ -17244,12 +17246,13 @@ const musicNetTick = setInterval
                                 m.netWait.toId = ch.id;
                                 const was = before && before !== ch.id ? (client.channels.cache.get (before) || null) : null;
                                 console.log ('[' + (d()) + '] [music] меня нет в голосовом -- возвращаюсь в «' +
-                                    ch.name + '» сам, как только связь ответит (место в треке и очередь помню)' +
+                                    ch.name + '» сам, как только связь ответит' +
+                                    (idle ? ' (музыки нет)' : ' (место в треке и очередь помню)') +
                                     (was ? ' (вместо «' + was.name + '»)' : ''));
                             }
                             voiceOutageAttempt (g);              // счёт обрывов: попытка возврата
-                            startRestored (g, ch, guild);
-                            if (m.connection) m.netWait = null;
+                            startRestored (g, ch, guild, idle);
+                            if (m.connection) { m.netWait = null; continue; }   // вошёл -- дальше музыка не ждёт сети
                         }
                     }
                     if (!m.connection) continue;
@@ -23326,10 +23329,18 @@ function destroyMusic (guildId, opts = {})
         m.leftByUser = !opts.unexpected || !!opts.kicked;
         saveMusicState (guildId);
     }
+    // без музыки обрыв -- не беда: не шлю «Связь пропала» в канал и не считаю его в счёте обрывов
+    const quiet = !!opts.quiet || (!!opts.unexpected && !opts.forget && !m.seekTrack && !m.tracks.length);
     if (opts.unexpected && !opts.forget && !m.leftByUser)
     {
         m.netWait = { tries: 0, at: Date.now (), lastWhy: 'связь с голосовым каналом пропала', rejoinAt: 0, rejoinLogged: false };
-        if (!opts.quiet)
+        if (quiet)
+        {
+            if (chId && !opts.quiet)
+                console.log ('[' + (d()) + '] [music] меня нет в голосовом -- вернусь в «' + (ch ? ch.name : chId) +
+                    '» сам, как только связь ответит (музыки нет; передумать -- /leave)');
+        }
+        else
         {
             voiceOutageStart (guildId, 'связь с голосовым каналом пропала');   // счёт обрывов: начало
             if (!chId || humansInChannel (guildId, chId) > 0)
@@ -23352,8 +23363,8 @@ function destroyMusic (guildId, opts = {})
     schedulePresence (true);
     if (chId)
         console.log ('[' + (d()) + '] [music] ' + whoText (opts.who) + 'вышел из «' + (ch ? ch.name : chId) + '»' +
-            (opts.quiet
-                ? ' (пересобираю подключение молча: музыки нет)'
+            (quiet
+                ? ' (музыки нет)'
                 : opts.forget
                     ? ' (очередь очищена)'
                     : ' (очередь сохранена' + (opts.unexpected ? ', обрыв связи' : '') + ': ' +
