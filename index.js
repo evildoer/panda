@@ -5697,7 +5697,7 @@ const $voiceStateChains = new Map ();
 function voiceStateEnqueue (key, fn)
 {
     const prev = $voiceStateChains.get (key) || Promise.resolve ();
-    const job = prev.then (fn, fn);
+    const job = prev.then (fn);
     const tail = job.catch (e => console.error ('[voiceStateUpdate] ' + oneLine ((e && e.message) || e)));
     $voiceStateChains.set (key, tail);
     tail.then (() => { if ($voiceStateChains.get (key) === tail) $voiceStateChains.delete (key); });
