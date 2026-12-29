@@ -5471,25 +5471,6 @@ function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = 
     }
 }
 
-// Вышел из голосового совсем: серверный мут снимается (Discord отдаёт это как канал без объекта).
-function voiceRoomMuteLeft (oldState, newState)
-{
-    if (!newState.member || newState.member.user.bot) return;
-    const room = voiceRoomRestriction (oldState, newState.id, PermissionsBitField.Flags.Speak);
-    console.log ('[' + (d()) + '] [voice] мут по комнате: ' + uuu (newState.member) + ' вышел из голосового -- серверный мут снят' +
-        (room ? ', ограничение осталось в ' + room + ' и вернётся при заходе туда' : ''));
-}
-
-// v2.171: то же для дефа -- раньше о снятой глухоте при выходе из голосового в логе не было ни строчки,
-// а о снятом муте было. Теперь деф говорит ровно так же.
-function voiceRoomDeafLeft (oldState, newState)
-{
-    if (!newState.member || newState.member.user.bot) return;
-    const room = voiceRoomRestriction (oldState, newState.id, PermissionsBitField.Flags.Connect);
-    console.log ('[' + (d()) + '] [voice] деф по комнате: ' + uuu (newState.member) + ' вышел из голосового -- серверный деф снят' +
-        (room ? ', ограничение осталось в ' + room + ' и вернётся при заходе туда' : ''));
-}
-
 // v2.171/172 -- человек ВНЕ голосового. Раньше эта ветка обработчика была ПУСТОЙ: и мут, и деф ходили только
 // по тем, кто в канале, а снять мут или деф рукой (кнопкой в списке участников) можно и тогда, когда человека
 // в комнате уже нет -- деф его как раз и выбивает из канала. Поэтому такая правка и проходила молча. Теперь
@@ -5650,23 +5631,10 @@ client.on ('voiceStateUpdate', async (oldState, newState) =>
         if (newState.channelId && newState.channelId !== oldState.channelId &&
             await isLobby (server, newState.channelId).catch (() => false))
             await personalRoomCreate (server, newState.member, newState.channelId).catch (console.error);
-        if (newState.channel === null && newState.channelId)
-        {
-            if (newState.serverMute)
-            {
-                const _p = newState.setMute (false);
-                voiceEditQuiet (_p, 'снятие мута при выходе из канала');
-                if (_p && typeof _p.then === 'function')
-                    _p.then (() => voiceRoomMuteLeft (oldState, newState)).catch (() => { });
-            }
-            if (newState.serverDeaf)
-            {
-                const _pd = newState.setDeaf (false);
-                voiceEditQuiet (_pd, 'снятие глухоты при выходе из канала');
-                if (_pd && typeof _pd.then === 'function')
-                    _pd.then (() => voiceRoomDeafLeft (oldState, newState)).catch (() => { });
-            }
-        }
+        // При выходе из голосового серверный мут/деф снять нельзя: Discord отвечает 40032 (не в голосовом).
+        // Флаг остаётся в голосовом состоянии; при заходе в комнату без личного запрета его снимает
+        // voiceRoomMuteSync («это был серверный мут без ограничения по комнате»), а личный запрет в
+        // комнате остаётся и вернётся при заходе туда.
         if (newState.channel && newState.channel.id)
         {
             let log_channel = SERVERS[server].log_channel || '';
