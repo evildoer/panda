@@ -5118,19 +5118,19 @@ async function logSendOrdered (channelId, payload)
         catch (e)
         {
             const why = oneLine ((e && e.message) || e);
-            if (e && e.logNoChannel)
-            {
-                logErrorRemember (channelId, why);
-                console.error ('[log] ' + why + ' -- запись пропущена');
-                return false;
-            }
-            const retry = logRetryable (e);
+            const noCh = !!(e && e.logNoChannel);
+            const retry = !noCh && logRetryable (e);
             if (retry && LOG_RETRY_DELAYS_MS[i] !== undefined)
             {
                 await logWait (LOG_RETRY_DELAYS_MS[i]);
                 continue;
             }
             logErrorRemember (channelId, why);
+            if (noCh)
+            {
+                console.error ('[log] ' + why + ' -- запись пропущена');
+                return false;
+            }
             if (retry)
                 return queueIt ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
             console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
@@ -22888,20 +22888,15 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
         lines.push (/^  /.test (l) ? l : '• ' + l);
     lines.push ('• ' + voiceWatchLine (vlog.watch));
     lines.push ('• ' + gwHealthLine ());
-    if (guildId && SERVERS[guildId])
+    // v2.305: в гильдии -- журнал этого сервера, из ЛС -- журнал каждого включённого сервера
+    const logServers = (guildId && SERVERS[guildId])
+        ? [guildId]
+        : Object.keys (SERVERS).filter (s => SERVERS[s] && SERVERS[s].allow);
+    for (const s of logServers)
     {
-        const lc = await logChannelState (guildId);
-        lines.push ('• 📝 Журнал сервера (log_channel): ' + lc.text + logLastErrorLine (guildId));
-    }
-    else
-    {
-        // v2.305: /health из ЛС не привязан к серверу -- показываю журнал каждого включённого сервера
-        for (const s of Object.keys (SERVERS))
-        {
-            if (!SERVERS[s] || !SERVERS[s].allow) continue;
-            const lc = await logChannelState (s);
-            lines.push ('• 📝 Журнал сервера «' + (SERVERS[s].name || s) + '» (log_channel): ' + lc.text + logLastErrorLine (s));
-        }
+        const lc = await logChannelState (s);
+        const title = s === guildId ? 'Журнал сервера' : 'Журнал сервера «' + (SERVERS[s].name || s) + '»';
+        lines.push ('• 📝 ' + title + ' (log_channel): ' + lc.text + logLastErrorLine (s));
     }
     {
         const dcLine = discordOutageLine ();
