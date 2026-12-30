@@ -5430,6 +5430,18 @@ async function voiceRoomDeny (room, uid, r, on)
     }
 }
 
+// Кто нажал кнопку: Discord пишет это в журнал аудита не сразу, поэтому до трёх попыток с паузой 800 мс.
+async function voiceRoomActor (guild, uid)
+{
+    for (let i = 0; i < 3; i++)
+    {
+        if (i) await new Promise (res => setTimeout (res, 800));
+        const actor = await auditWho (guild, AuditLogEvent.MemberUpdate, uid, 20000).catch (() => null);
+        if (actor) return actor;
+    }
+    return null;
+}
+
 // Единственное место, где о муте/дефе узнают человек и staff: письмо в личку, запись в журнал сервера
 // и строка-итог в живом логе (v2.263): что получилось с правами комнаты, журналом сервера и письмом.
 // Для нажатия кнопки строка о самом действии печатается сразу (opt.line, без имени), а имя
@@ -5501,17 +5513,7 @@ async function voiceRoomTell (source, state, r, on, room, o)
                     .then (() => 'ЛС: отправил')
                     .catch (e => 'ЛС: не дошло (' + oneLine (e && e.message) + ')');
         const actorJob = (source === 'кнопка' && src.audit && typeof room.guild.fetchAuditLogs === 'function')
-            ? (async () =>
-            {
-                // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ждём его до ~2 с.
-                for (let i = 0; i < 3; i++)
-                {
-                    if (i) await new Promise (res => setTimeout (res, 800));
-                    const actor = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
-                    if (actor) return actor;
-                }
-                return null;
-            }) ()
+            ? voiceRoomActor (room.guild, state.id)
             : Promise.resolve (null);
         const [journalText, dmText, actor] = await Promise.all ([journalJob, dmJob, actorJob]);
         results.push (journalText, dmText);
@@ -11255,21 +11257,27 @@ async function runSelfTest ()
                         const logIdT = 'logp_' + Date.now ();
                         SERVERS[SRV] = { name: 'selftest', allow: false, log_channel: logIdT };
                         const sentT = [];
+                        let activeT = 0, maxT = 0;
+                        const slowT = async tag =>
+                        {
+                            activeT++;
+                            if (activeT > maxT) maxT = activeT;
+                            await new Promise (res => setTimeout (res, 50));
+                            activeT--;
+                            sentT.push (tag);
+                        };
                         client.channels.cache.set (logIdT, { id: logIdT, name: 'журнал', isTextBased: () => true,
-                            send: async () => { await new Promise (res => setTimeout (res, 80)); sentT.push ('journal'); return {}; } });
+                            send: async () => { await slowT ('journal'); return {}; } });
                         const rDeafT = VOICE_ROOM_RULES.find (x => x.kind === 'деф');
                         const memberT = { id: 'u1', partial: false, nickname: '', user: { id: 'u1', username: 'u1', bot: false,
-                            displayAvatarURL: () => '' },
-                            send: async () => { await new Promise (res => setTimeout (res, 80)); sentT.push ('dm'); } };
+                            displayAvatarURL: () => '' }, send: async () => { await slowT ('dm'); } };
                         const roomT = { id: 'roomT', name: 'Комната', guild: { id: SRV, members: { cache: new Map () } },
                             permissionOverwrites: { cache: new Map () } };
-                        const t0 = Date.now ();
                         await voiceRoomTell ('кнопка', { id: 'u1', member: memberT }, rDeafT, true, roomT, { owners: new Map () });
-                        const msT = Date.now () - t0;
                         client.channels.cache.delete (logIdT);
                         SERVERS[SRV] = prevCfgT;
                         selfCheck ('голос: журнал и ЛС при нажатии кнопки идут одновременно, строка-итог не ждёт их по очереди',
-                            sentT.length === 2 && msT < 145, [msT, sentT]);
+                            maxT === 2 && sentT.length === 2, [maxT, sentT]);
                     }
                     {
                         // v2.297: записи в один журнал уходят по очереди и не обгоняют друг друга
