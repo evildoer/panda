@@ -4630,16 +4630,17 @@ async function roleNoCatchUp (server)
 // v2.301: личную комнату бот создаёт сам (personalRoomCreate), и о ней уже говорит строка [room].
 // Чтобы [channel] не повторял то же самое, создание помечается до запроса, а channelCreate метку снимает.
 const $roomCreating = new Map ();      // parentId + '\n' + имя -> until
+function roomCreatingKey (parentId, name) { return String (parentId || '') + '\n' + String (name); }
 function roomCreatingMark (parentId, name)
 {
     const now = Date.now ();
     if ($roomCreating.size > 50)
         for (const [k, until] of $roomCreating) if (until <= now) $roomCreating.delete (k);
-    $roomCreating.set (String (parentId || '') + '\n' + String (name), now + 15000);
+    $roomCreating.set (roomCreatingKey (parentId, name), now + 15000);
 }
 function roomCreatingTake (parentId, name)
 {
-    const k = String (parentId || '') + '\n' + String (name);
+    const k = roomCreatingKey (parentId, name);
     const until = $roomCreating.get (k);
     if (!until) return false;
     $roomCreating.delete (k);
@@ -4670,8 +4671,7 @@ var bitrate = 64;
                 newChannel.setBitrate (bitrate * 1000)
                 .catch (e => console.error ('[channelCreate] ошибка битрейта: ' + oneLine ((e && e.message) || e)));
                 await roleNoEnsure (server, newChannel);
-                // у своей комнаты владелец и права получил ещё при создании -- второй строки [owner] не надо
-                const owners = botRoom ? new Map () : await ownersOf (newChannel);
+                let owners = await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
                     owner = await memberWithRoles (server, newChannel.guild, owner);
@@ -4684,13 +4684,18 @@ var bitrate = 64;
                     (
                         async channel =>
                         {
-                            modNick
-                            (
-                                server, owner
-                            )
-                            .catch (console.error);
+                            // у своей комнаты права владелец получил ещё при создании: запись в журнал сервера
+                            // остаётся, а второй строки [owner] в консоль не надо
+                            if (!botRoom)
+                            {
+                                modNick
+                                (
+                                    server, owner
+                                )
+                                .catch (console.error);
+                                console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
+                            }
                             logChannelOwnerRights (server, newChannel, owner, false);
-                            console.log ('[' + (d()) + '] [owner] ' + uuu (owner) + ' получил права в канале «' + newChannel.name + '»');
                         }
                     )
                     .catch (e => console.error ('[channelUpdate] ошибка прав канала: ' + e.message));
@@ -5236,10 +5241,13 @@ function logVoiceEvent (oldState, newState)
         }
         else if (o && n && o !== n)
         {
-            const moved = botMoveTake (newState.guild, newState.id, o, n);
-            voiceLogLine (server, (moved ? 'бот перенёс ' : '') + who + (moved ? '' : ' перешёл') + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
-            if (!moved)
+            if (botMoveTake (newState.guild, newState.id, o, n))
+                voiceLogLine (server, 'бот перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
+            else
+            {
+                voiceLogLine (server, who + ' перешёл из канала ' + nm (oldState) + ' в канал ' + nm (newState));
                 byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
+            }
         }
         if (oldState.selfMute  !== newState.selfMute)
             voiceLogLine (server, who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
@@ -5745,7 +5753,7 @@ function voiceStateSnap (st)
 // так строки в консоли идут по событиям (сначала «зашёл в общий канал — снято: деф», потом комната).
 // Ответ Discord ждём: следующий перенос не уйдёт раньше снятия флагов. Возвращает true, если личных
 // запретов в общем канале нет и дальше решать нечего.
-async function commonChannelClear (server, oldState, newState)
+async function commonChannelClear (server, newState)
 {
     if (!newState.channel || !newState.channel.id) return false;
     const channel_common = SERVERS[server].channel_common || '';
@@ -5837,7 +5845,7 @@ async function handleVoiceStateUpdate (server, oldState, newState)
             newState.channelId !== oldState.channelId)
             await catchUpOwnerRights (server, newState.member, newState.channel).catch (console.error);
         // v2.301: общий канал -- сразу, до создания комнаты: строки идут по событиям
-        const _commonDone = await commonChannelClear (server, oldState, newState)
+        const _commonDone = await commonChannelClear (server, newState)
             .catch (e => { console.error ('[voice] общий канал: ' + oneLine ((e && e.message) || e)); return false; });
         // v2.229: сперва убираем опустевшие свои комнаты, потом создаём комнату для лобби.
         // v2.232: лобби берутся из базы (lobbies), а не из конфига; лобби бывает сколько угодно.
@@ -7397,7 +7405,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
             permissionOverwrites: overwrites,
         }
     )
-    .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
+    .catch (e => { $roomCreating.delete (roomCreatingKey (parentId, name)); console.error ('[room] ошибка создания: ' + e.message); return null; });
     if (!created) return;
     personalRoomFreshMark (created.id);
     const _roomParent = (created.parent && created.parent.name) || (parentCh && parentCh.name) || '';
@@ -11239,7 +11247,7 @@ async function runSelfTest ()
                             channel: cmnRoom, channelId: 'cmn1', serverMute: false, serverDeaf: true,
                             setMute: async () => {},
                             setDeaf: async v => { await new Promise (res => setTimeout (res, 20)); deafCall = v; } };
-                        const cmnDone = await commonChannelClear (SRV, { channelId: 'c0' }, cmnNew);
+                        const cmnDone = await commonChannelClear (SRV, cmnNew);
                         SERVERS[SRV] = _prevCfgC;
                         selfCheck ('голос: общий канал ждёт снятия дефа и говорит, что дальше решать нечего',
                             cmnDone === true && deafCall === false, [cmnDone, deafCall]);
