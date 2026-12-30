@@ -4001,6 +4001,29 @@ client.on ('messageCreate', async message =>
         }
     }
 });
+// v2.301: перенос, который сделал сам бот, узнаётся в voiceStateUpdate по паре каналов: тогда строка
+// «бот перенёс ...» пишется сразу (а не через 1-2 с из журнала аудита, уже после следующих событий).
+const $botMoves = new Map ();          // сервер:участник -> { from, to, until }
+function botMoveMark (server, uid, fromId, toId)
+{
+    if (!server || !uid || !fromId || !toId) return;
+    const now = Date.now ();
+    if ($botMoves.size > 200)
+        for (const [k, m] of $botMoves) if (m.until <= now) $botMoves.delete (k);
+    $botMoves.set (server + ':' + uid, { from: String (fromId), to: String (toId), until: now + 15000 });
+}
+function botMoveTake (guild, uid, fromId, toId)
+{
+    const server = guild && guild.id;
+    const key = server + ':' + uid;
+    const m = $botMoves.get (key);
+    if (!m) return false;
+    if (Date.now () > m.until) { $botMoves.delete (key); return false; }
+    if (m.from !== String (fromId) || m.to !== String (toId)) return false;
+    $botMoves.delete (key);
+    return true;
+}
+
 async function moveToVoice (state, channel_id, reason)
 {
     let who = state.member ? uuu (state.member) : state.id;
@@ -4017,6 +4040,7 @@ async function moveToVoice (state, channel_id, reason)
         console.error ('[voice] перенос ' + who + ': канал «' + target.name + '» не голосовой (type=' + target.type + ')');
         return false;
     }
+    botMoveMark (state.guild && state.guild.id, state.id, state.channelId, target.id);
     let ok = true;
     await state.setChannel (target, reason)
         .catch (e => { ok = false; console.error ('[voice] перенос ' + who + ' в «' + target.name + '»: ' + e.message); });
@@ -4603,6 +4627,25 @@ async function roleNoCatchUp (server)
     return changed;
 }
 
+// v2.301: личную комнату бот создаёт сам (personalRoomCreate), и о ней уже говорит строка [room].
+// Чтобы [channel] не повторял то же самое, создание помечается до запроса, а channelCreate метку снимает.
+const $roomCreating = new Map ();      // parentId + '\n' + имя -> until
+function roomCreatingMark (parentId, name)
+{
+    const now = Date.now ();
+    if ($roomCreating.size > 50)
+        for (const [k, until] of $roomCreating) if (until <= now) $roomCreating.delete (k);
+    $roomCreating.set (String (parentId || '') + '\n' + String (name), now + 15000);
+}
+function roomCreatingTake (parentId, name)
+{
+    const k = String (parentId || '') + '\n' + String (name);
+    const until = $roomCreating.get (k);
+    if (!until) return false;
+    $roomCreating.delete (k);
+    return until > Date.now ();
+}
+
 client.on ('channelCreate', async (newChannel) =>
 {
     const guild = newChannel.guild ?? client.guilds.cache.get (newChannel.guildId);
@@ -4611,7 +4654,9 @@ client.on ('channelCreate', async (newChannel) =>
         const server = guild.id;
         if (server in SERVERS && SERVERS[server].allow)
         {
-            console.log ('[' + (d()) + '] [channel] создан канал «' + newChannel.name + '» ' + (newChannel.parent ? 'в категории «' + newChannel.parent.name + '»' : 'в корне'));
+            const botRoom = roomCreatingTake (newChannel.parentId || null, newChannel.name);
+            if (!botRoom)
+                console.log ('[' + (d()) + '] [channel] создан канал «' + newChannel.name + '» ' + (newChannel.parent ? 'в категории «' + newChannel.parent.name + '»' : 'в корне'));
             if (newChannel.type === ChannelType.GuildVoice)
             {
 var bitrate = 64;
@@ -4625,7 +4670,8 @@ var bitrate = 64;
                 newChannel.setBitrate (bitrate * 1000)
                 .catch (e => console.error ('[channelCreate] ошибка битрейта: ' + oneLine ((e && e.message) || e)));
                 await roleNoEnsure (server, newChannel);
-                let owners = await ownersOf (newChannel);
+                // у своей комнаты владелец и права получил ещё при создании -- второй строки [owner] не надо
+                const owners = botRoom ? new Map () : await ownersOf (newChannel);
                 for (let [id, owner] of owners)
                 {
                     owner = await memberWithRoles (server, newChannel.guild, owner);
@@ -5190,8 +5236,10 @@ function logVoiceEvent (oldState, newState)
         }
         else if (o && n && o !== n)
         {
-            voiceLogLine (server, who + ' перешёл из канала ' + nm (oldState) + ' в канал ' + nm (newState));
-            byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
+            const moved = botMoveTake (newState.guild, newState.id, o, n);
+            voiceLogLine (server, (moved ? 'бот перенёс ' : '') + who + (moved ? '' : ' перешёл') + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
+            if (!moved)
+                byWhom (newState.guild, AuditLogEvent.MemberMove, 'перенёс ' + who + ' из канала ' + nm (oldState) + ' в канал ' + nm (newState));
         }
         if (oldState.selfMute  !== newState.selfMute)
             voiceLogLine (server, who + (newState.selfMute  ? ' выключил микрофон' : ' включил микрофон') + ' в канале ' + nm (cur));
@@ -5209,8 +5257,8 @@ function logVoiceEvent (oldState, newState)
 // «Target user is not connected to voice» -- это не поломка бота, и стеком пугать не надо.
 function voiceEditQuiet (p, what)
 {
-    if (!p || typeof p.catch !== 'function') return;
-    p.catch (e =>
+    if (!p || typeof p.catch !== 'function') return Promise.resolve ();
+    return p.catch (e =>
     {
         const code = (e && e.code) || (e && e.rawError && e.rawError.code);
         if (code === 40032 || code === 10013) return;      // уже не в канале -- снимать нечего
@@ -5557,7 +5605,7 @@ function voiceRoomMuteSync (oldState, newState, note = '', tell = false, room = 
             line: () => console.log ('[' + (d()) + '] [voice] ' + r.kind + ' по комнате: ' + who + ' в ' + here + ' ' + r.done +
                 (left ? ' -- ограничение осталось в ' + left + ' и вернётся при заходе туда'
                       : (note ? ' -- ограничения по комнатам у него нет (' + note + ')'
-                              : ' -- это был серверный ' + r.kind + ' без ограничения по комнате'))),
+                              : ' -- это серверный ' + r.kind + ' (в этой комнате личного запрета нет, поэтому снят)'))),
         })
         .catch (console.error);
     }
@@ -5693,6 +5741,36 @@ function voiceStateSnap (st)
 
 // v2.299: события одного участника идут строго по одному: если он быстро нажал мут и сразу вышел,
 // второе событие ждёт конца первого. Снимок берётся сразу в обработчике, ещё до очереди.
+// v2.301: общий канал -- снять серверные мут/деф одной строкой ещё ДО создания комнаты и переноса:
+// так строки в консоли идут по событиям (сначала «зашёл в общий канал — снято: деф», потом комната).
+// Ответ Discord ждём: следующий перенос не уйдёт раньше снятия флагов. Возвращает true, если личных
+// запретов в общем канале нет и дальше решать нечего.
+async function commonChannelClear (server, oldState, newState)
+{
+    if (!newState.channel || !newState.channel.id) return false;
+    const channel_common = SERVERS[server].channel_common || '';
+    if (!channel_common || newState.channel.id !== channel_common) return false;
+    const botMember = !!(newState.member && newState.member.user && newState.member.user.bot);
+    if (botMember && !(client.user && newState.id !== client.user.id)) return false;
+    // Если в самом общем канале у человека есть личный запрет (Speak/Connect), этот запрет сильнее:
+    // такой флаг не трогаем, а дальше (ниже) решает общий слой комнат.
+    const cmnSpeak = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Speak);
+    const cmnConnect = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Connect);
+    const appeal = [];
+    if (!cmnSpeak && newState.serverMute)
+    {
+        await voiceEditQuiet (newState.setMute (false), 'общий канал, снятие мута');
+        appeal.push ('мут');
+    }
+    if (!cmnConnect && newState.serverDeaf)
+    {
+        await voiceEditQuiet (newState.setDeaf (false), 'общий канал, снятие глухоты');
+        appeal.push ('деф');
+    }
+    if (appeal.length) appealLog (server, newState, appeal);
+    return !cmnSpeak && !cmnConnect;
+}
+
 const $voiceStateChains = new Map ();
 function voiceStateEnqueue (key, fn)
 {
@@ -5758,6 +5836,9 @@ async function handleVoiceStateUpdate (server, oldState, newState)
         if (newState.member && !newState.member.user.bot && newState.channel &&
             newState.channelId !== oldState.channelId)
             await catchUpOwnerRights (server, newState.member, newState.channel).catch (console.error);
+        // v2.301: общий канал -- сразу, до создания комнаты: строки идут по событиям
+        const _commonDone = await commonChannelClear (server, oldState, newState)
+            .catch (e => { console.error ('[voice] общий канал: ' + oneLine ((e && e.message) || e)); return false; });
         // v2.229: сперва убираем опустевшие свои комнаты, потом создаём комнату для лобби.
         // v2.232: лобби берутся из базы (lobbies), а не из конфига; лобби бывает сколько угодно.
         if (oldState.channelId)
@@ -5779,44 +5860,22 @@ async function handleVoiceStateUpdate (server, oldState, newState)
             await personalRoomCreate (server, newState.member, newState.channelId).catch (console.error);
         // При выходе из голосового серверный мут/деф снять нельзя: Discord отвечает 40032 (не в голосовом).
         // Флаг остаётся в голосовом состоянии; при заходе в комнату без личного запрета его снимает
-        // voiceRoomMuteSync («это был серверный мут без ограничения по комнате»), а личный запрет в
-        // комнате остаётся и вернётся при заходе туда.
+        // voiceRoomMuteSync («это серверный мут (в этой комнате личного запрета нет, поэтому снят)»),
+        // а личный запрет в комнате остаётся и вернётся при заходе туда.
         if (newState.channel && newState.channel.id)
         {
-            let log_channel = SERVERS[server].log_channel || '';
             let channel_common = SERVERS[server].channel_common || '';
             const _botMember = !!(newState.member && newState.member.user && newState.member.user.bot);
             const _asMember = !_botMember || (client.user && newState.id !== client.user.id);
             if (_asMember)
             {
+                if (_commonDone) return;             // общий канал обработан выше (commonChannelClear)
                 let owners = await ownersOf (newState.channel);
                 if (!newState.channel || !newState.channel.id) return;
                 if (oldState.serverMute === null)
                     oldState.serverMute = newState.serverMute;
                 if (oldState.serverDeaf === null)
                     oldState.serverDeaf = newState.serverDeaf;
-                if (newState.channel.id === channel_common)
-                {
-                    // v2.284: общий канал снимает серверные мут и глухоту и пишет об этом в журнал сервера
-                    // одной строкой: «зашёл в общий канал — снято: мут и деф». Но если в самом общем канале
-                    // у человека есть личный запрет (Speak/Connect), этот запрет сильнее: такой флаг не
-                    // трогаем, а если запрет есть хоть на один вид, дальше (ниже) решает общий слой комнат.
-                    const _cmnSpeak = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Speak);
-                    const _cmnConnect = voiceRoomDenyOf (newState.channel, newState.id, PermissionsBitField.Flags.Connect);
-                    const _appeal = [];
-                    if (!_cmnSpeak && newState.serverMute)
-                    {
-                        voiceEditQuiet (newState.setMute (false), 'общий канал, снятие мута');
-                        _appeal.push ('мут');
-                    }
-                    if (!_cmnConnect && newState.serverDeaf)
-                    {
-                        voiceEditQuiet (newState.setDeaf (false), 'общий канал, снятие глухоты');
-                        _appeal.push ('деф');
-                    }
-                    if (_appeal.length) appealLog (server, newState, _appeal);
-                    if (!_cmnSpeak && !_cmnConnect) return;
-                }
                 // v2.172: все четыре случая «мут/деф поменяли в списке участников» идут в единый слой -- раньше
                 // каждый был написан своими словами и своими записями, и они расходились с остальными дорожками.
                 // Здесь остаются только порядки сервера: общий канал (выше), освобождение от дефа и боты.
@@ -7170,11 +7229,11 @@ async function sweepNicks (server)
             nickCancel (server, member.id);
             if (plan.kind === 'fix' || plan.kind === 'add')
                 await setNickLogged (member, nickNew)
-                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] ' + (plan.kind === 'fix' ? 'поправил' : 'выдал') + ' ключ ' + tag + ' (sweep) ' + who + ' в канале «' + channel.name + '»'); })
+                    .then (() => { added++; console.log ('[' + (d()) + '] [nick] ' + (plan.kind === 'fix' ? 'поправил' : 'выдал') + ' ключ ' + tag + ' (при обходе) ' + who + ' в канале «' + channel.name + '»'); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + who + ': ' + e.message));
             else
                 await setNickLogged (member, nickNew)
-                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (plan.kind === 'staff' ? '(staff) ' : '(sweep) ') + who); })
+                    .then (() => { removed++; console.log ('[' + (d()) + '] [nick] снял ключ ' + tag + ' ' + (plan.kind === 'staff' ? '(staff) ' : '(при обходе) ') + who); })
                     .catch (e => console.error ('[nick][sweep] ошибка для ' + who + ': ' + e.message));
         }
         // v2.257: ключ положен только тому, кто СИДИТ в канале, где он владелец. Кто вне
@@ -7319,6 +7378,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
         ? (guild.channels.cache.get (String (parentId)) ||
             await guild.channels.fetch (String (parentId)).catch (() => null))
         : null;
+    roomCreatingMark (parentId, name);
     const overwrites = [];
     if (parentCh && parentCh.permissionOverwrites)
         for (const ow of parentCh.permissionOverwrites.cache.values ())
@@ -7340,7 +7400,9 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     .catch (e => { console.error ('[room] ошибка создания: ' + e.message); return null; });
     if (!created) return;
     personalRoomFreshMark (created.id);
-    console.log ('[' + (d()) + '] [room] создал комнату «' + created.name + '» для ' + uuu (member));
+    const _roomParent = (created.parent && created.parent.name) || (parentCh && parentCh.name) || '';
+    console.log ('[' + (d()) + '] [room] создал комнату «' + created.name + '» для ' + uuu (member) +
+        (_roomParent ? ' в категории «' + _roomParent + '»' : ' в корне'));
     // запоминаю свою комнату в базе -- уборка трогает только такие каналы
     try
     {
@@ -7348,6 +7410,8 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
     }
     catch (e) { console.error ('[room] не смог запомнить комнату ' + created.id + ': ' + e.message); }
     if (member.voice.channelId === lobbyId)
+    {
+        botMoveMark (server, member.id, lobbyId, created.id);
         await member.voice.setChannel (created.id)
             .catch (e =>
             {
@@ -7356,6 +7420,7 @@ async function personalRoomCreateNow (server, guild, member, lobbyId)
                 else
                     console.error ('[' + (d()) + '] [room] ошибка перевода: ' + oneLine ((e && e.message) || e));
             });
+    }
     // v2.257: ключ ставит только общий порядок modNick -- и только если человек уже сидит
     // в канале, где он владелец (переезд в новую комнату тоже зовёт modNick из voiceStateUpdate).
     modNick (server, member).catch (console.error);
@@ -11153,6 +11218,31 @@ async function runSelfTest ()
                         selfCheck ('голос: снимок состояния не меняется, когда сырое событие уже переиспользовано',
                             sn.channelId === 'c1' && !!sn.channel && sn.channel.name === 'Зал' &&
                             sn.serverMute === false && sn.serverDeaf === true && sn.streaming === false && kicked === 'u1');
+                    }
+                    {
+                        // v2.301: свою комнату [channel] второй раз не пишет, перенос ботом узнаётся сразу,
+                        // а общий канал ждёт снятия флага
+                        roomCreatingMark ('cat1', '@new');
+                        selfCheck ('комната: метка своей комнаты снимается один раз ([channel] не дублирует [room])',
+                            roomCreatingTake ('cat1', '@new') === true && roomCreatingTake ('cat1', '@new') === false &&
+                            roomCreatingTake ('cat2', '@new') === false);
+                        botMoveMark ('g1', 'u1', 'c1', 'c2');
+                        selfCheck ('голос: перенос ботом узнаётся по паре каналов и снимается один раз',
+                            botMoveTake ({ id: 'g1' }, 'u1', 'c1', 'c9') === false &&
+                            botMoveTake ({ id: 'g1' }, 'u1', 'c1', 'c2') === true &&
+                            botMoveTake ({ id: 'g1' }, 'u1', 'c1', 'c2') === false);
+                        const _prevCfgC = SERVERS[SRV];
+                        SERVERS[SRV] = { name: 'selftest', allow: false, channel_common: 'cmn1' };
+                        let deafCall = null;
+                        const cmnRoom = { id: 'cmn1', name: 'Общий', permissionOverwrites: { cache: new Map () } };
+                        const cmnNew = { id: 'u1', member: { id: 'u1', user: { username: 'u1', bot: false } },
+                            channel: cmnRoom, channelId: 'cmn1', serverMute: false, serverDeaf: true,
+                            setMute: async () => {},
+                            setDeaf: async v => { await new Promise (res => setTimeout (res, 20)); deafCall = v; } };
+                        const cmnDone = await commonChannelClear (SRV, { channelId: 'c0' }, cmnNew);
+                        SERVERS[SRV] = _prevCfgC;
+                        selfCheck ('голос: общий канал ждёт снятия дефа и говорит, что дальше решать нечего',
+                            cmnDone === true && deafCall === false, [cmnDone, deafCall]);
                     }
                     {
                         // v2.297: записи в один журнал уходят по очереди и не обгоняют друг друга
