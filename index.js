@@ -5457,70 +5457,67 @@ async function voiceRoomTell (source, state, r, on, room, o)
         const server = room.guild.id;
         const log_channel = SERVERS[server] ? (SERVERS[server].log_channel || '') : '';
         const roomName = voiceRoomName (room);
+        // v2.303: журнал, ЛС и поиск нажавшего идут одновременно: строка-итог ждёт самое долгое из них,
+        // а не сумму. Раньше кнопка «нажал ...» появлялась в логе через 2-3 с после переноса.
         const results = [];
         if (source === 'кнопка')
             results.push ('права комнаты: ок');
-        if (log_channel)
-        {
-            const sent = await logTo (log_channel).send
-            ({
-                embeds:
-                [{
-                    author:
-                    {
-                        name: uuu (member),
-                        icon_url: member.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
-                    },
-                    // серый -- ЛС не ушло из-за channel_rights_dm_toggle: человек мог не узнать об ограничении
-                    color: (dmOff && !member.user.bot) ? 0x808080 : (on ? r.colorOn : r.colorOff),
-                    description: u (state.id) + ' ' + words + (src.note ? ' ' + src.note : '') + '\n' +
-                        voiceRoomOwnersLine (owners),
-                    footer: { text: SERVERS[server].name },
-                    timestamp: dt (),
-                }],
-            });
-            results.push ('журнал сервера: ' + (sent === true ? 'записал' : (sent === 'queued' ? 'отложил (повторю в фоне)' : 'не вышло')));
-        }
-        else results.push ('журнал сервера: не настроен');
-        if (member.user.bot)
-            results.push ('ЛС: не нужно (бот)');
-        else if (dmOff)
-            results.push ('ЛС: не отправлял (channel_rights_dm_toggle: false)');
-        else
-        {
-            try
-            {
-                await member.send
+        const journalJob = log_channel
+            ? logTo (log_channel).send
                 (
                     {
                         embeds:
                         [{
-                            color: on ? r.colorOn : r.colorOff,
-                            description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners),
+                            author:
+                            {
+                                name: uuu (member),
+                                icon_url: member.user.displayAvatarURL ({extension: 'png', forceStatic: false, size: 1024}),
+                            },
+                            // серый -- ЛС не ушло из-за channel_rights_dm_toggle: человек мог не узнать об ограничении
+                            color: (dmOff && !member.user.bot) ? 0x808080 : (on ? r.colorOn : r.colorOff),
+                            description: u (state.id) + ' ' + words + (src.note ? ' ' + src.note : '') + '\n' +
+                                voiceRoomOwnersLine (owners),
+                            footer: { text: SERVERS[server].name },
+                            timestamp: dt (),
                         }],
-                    });
-                results.push ('ЛС: отправил');
-            }
-            catch (e)
+                    }
+                )
+                .then (sent => 'журнал сервера: ' + (sent === true ? 'записал' : (sent === 'queued' ? 'отложил (повторю в фоне)' : 'не вышло')))
+            : Promise.resolve ('журнал сервера: не настроен');
+        const dmJob = member.user.bot
+            ? Promise.resolve ('ЛС: не нужно (бот)')
+            : dmOff
+                ? Promise.resolve ('ЛС: не отправлял (channel_rights_dm_toggle: false)')
+                : member.send
+                    (
+                        {
+                            embeds:
+                            [{
+                                color: on ? r.colorOn : r.colorOff,
+                                description: u (state.id) + ', вам ' + words + '\n' + voiceRoomOwnersLine (owners),
+                            }],
+                        }
+                    )
+                    .then (() => 'ЛС: отправил')
+                    .catch (e => 'ЛС: не дошло (' + oneLine (e && e.message) + ')');
+        const actorJob = (source === 'кнопка' && src.audit && typeof room.guild.fetchAuditLogs === 'function')
+            ? (async () =>
             {
-                results.push ('ЛС: не дошло (' + oneLine (e && e.message) + ')');
-            }
-        }
-        let head;
-        if (source === 'кнопка')
-        {
-            // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ждём его до ~2 с.
-            let actor = null;
-            if (src.audit && typeof room.guild.fetchAuditLogs === 'function')
-            {
-                for (let i = 0; i < 3 && !actor; i++)
+                // Кто нажал кнопку, Discord пишет в журнал аудита не сразу -- ждём его до ~2 с.
+                for (let i = 0; i < 3; i++)
                 {
                     if (i) await new Promise (res => setTimeout (res, 800));
-                    actor = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
+                    const actor = await auditWho (room.guild, AuditLogEvent.MemberUpdate, state.id, 20000).catch (() => null);
+                    if (actor) return actor;
                 }
-            }
+                return null;
+            }) ()
+            : Promise.resolve (null);
+        const [journalText, dmText, actor] = await Promise.all ([journalJob, dmJob, actorJob]);
+        results.push (journalText, dmText);
+        let head;
+        if (source === 'кнопка')
             head = actor ? 'нажал ' + whoText (actor).trim () : 'имя нажавшего не выяснил (в журнале аудита не нашлось)';
-        }
         else
             head = r.kind + ' по комнате: ' + uuu (member) + ' в ' + roomName;
         console.log ('[' + (d()) + '] [voice] ' + head + ' -- ' + results.join (', '));
@@ -11251,6 +11248,28 @@ async function runSelfTest ()
                         SERVERS[SRV] = _prevCfgC;
                         selfCheck ('голос: общий канал ждёт снятия дефа и говорит, что дальше решать нечего',
                             cmnDone === true && deafCall === false, [cmnDone, deafCall]);
+                    }
+                    {
+                        // v2.303: журнал и ЛС при нажатии кнопки идут одновременно, а не по очереди
+                        const prevCfgT = SERVERS[SRV];
+                        const logIdT = 'logp_' + Date.now ();
+                        SERVERS[SRV] = { name: 'selftest', allow: false, log_channel: logIdT };
+                        const sentT = [];
+                        client.channels.cache.set (logIdT, { id: logIdT, name: 'журнал', isTextBased: () => true,
+                            send: async () => { await new Promise (res => setTimeout (res, 80)); sentT.push ('journal'); return {}; } });
+                        const rDeafT = VOICE_ROOM_RULES.find (x => x.kind === 'деф');
+                        const memberT = { id: 'u1', partial: false, nickname: '', user: { id: 'u1', username: 'u1', bot: false,
+                            displayAvatarURL: () => '' },
+                            send: async () => { await new Promise (res => setTimeout (res, 80)); sentT.push ('dm'); } };
+                        const roomT = { id: 'roomT', name: 'Комната', guild: { id: SRV, members: { cache: new Map () } },
+                            permissionOverwrites: { cache: new Map () } };
+                        const t0 = Date.now ();
+                        await voiceRoomTell ('кнопка', { id: 'u1', member: memberT }, rDeafT, true, roomT, { owners: new Map () });
+                        const msT = Date.now () - t0;
+                        client.channels.cache.delete (logIdT);
+                        SERVERS[SRV] = prevCfgT;
+                        selfCheck ('голос: журнал и ЛС при нажатии кнопки идут одновременно, строка-итог не ждёт их по очереди',
+                            sentT.length === 2 && msT < 145, [msT, sentT]);
                     }
                     {
                         // v2.297: записи в один журнал уходят по очереди и не обгоняют друг друга
