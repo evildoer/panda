@@ -5030,6 +5030,7 @@ async function logBgRun (channelId)
     try
     {
         await logSendOnce (item.channelId, item.payload);
+        logErrorClear (item.channelId);
         st.list.shift ();
         sentOne = true;
         console.log ('[' + (d()) + '] [log] отложенная запись в журнал ' + item.channelId + ' дошла (попыток в фоне: ' + (item.tries + 1) + ')');
@@ -5038,6 +5039,7 @@ async function logBgRun (channelId)
     {
         const why = oneLine ((e && e.message) || e);
         item.tries++;
+        logErrorRemember (item.channelId, why);
         const noCh = !!(e && e.logNoChannel);
         if (noCh || !logRetryable (e) || item.tries >= LOG_BG_RETRY_MS.length)
         {
@@ -5063,6 +5065,26 @@ async function logBgRun (channelId)
 // Очередь отправки на каждый журнал: записи одного канала уходят строго по одной и по порядку.
 // Пока в фоновой очереди есть отложенные записи этого журнала, новая не уходит сразу (иначе она
 // обгонит старые); если фоновая очередь переполнена -- новая пропускается, но тоже не обгоняет.
+// v2.305: последняя неудачная отправка в журнал канала -- её показывает /health, чтобы владелец видел,
+// что журнал не пишется. Удачная отправка запись очищает.
+const $logLastErr = new Map ();          // канал -> { at, why }
+function logErrorRemember (channelId, why)
+{
+    $logLastErr.set (String (channelId), { at: Date.now (), why: oneLine (why, 140) });
+}
+function logErrorClear (channelId)
+{
+    $logLastErr.delete (String (channelId));
+}
+function logLastErrorLine (server)
+{
+    const id = server && SERVERS[server] && SERVERS[server].log_channel;
+    if (!id) return '';
+    const e = $logLastErr.get (String (id));
+    if (!e) return '';
+    return '; последняя ошибка отправки: ' + e.why + ' (' + fmtAgo (Date.now () - e.at) + ' назад)';
+}
+
 const $logSendChain = new Map ();
 function logTo (channelId)
 {
@@ -5092,12 +5114,13 @@ async function logSendOrdered (channelId, payload)
         return queueIt ('[log] запись в журнал ' + channelId + ': связь ещё не восстановилась -- отложил в очередь');
     for (let i = 0; ; i++)
     {
-        try { await logSendOnce (channelId, payload); return true; }
+        try { await logSendOnce (channelId, payload); logErrorClear (channelId); return true; }
         catch (e)
         {
             const why = oneLine ((e && e.message) || e);
             if (e && e.logNoChannel)
             {
+                logErrorRemember (channelId, why);
                 console.error ('[log] ' + why + ' -- запись пропущена');
                 return false;
             }
@@ -5107,6 +5130,7 @@ async function logSendOrdered (channelId, payload)
                 await logWait (LOG_RETRY_DELAYS_MS[i]);
                 continue;
             }
+            logErrorRemember (channelId, why);
             if (retry)
                 return queueIt ('[log] запись в журнал ' + channelId + ' не удалась: ' + why + ' -- отложил, повторю в фоне');
             console.error ('[log] запись в журнал ' + channelId + ' не удалась: ' + why);
@@ -11250,6 +11274,28 @@ async function runSelfTest ()
                         SERVERS[SRV] = _prevCfgC;
                         selfCheck ('голос: общий канал ждёт снятия дефа и говорит, что дальше решать нечего',
                             cmnDone === true && deafCall === false, [cmnDone, deafCall]);
+                    }
+                    {
+                        // v2.305: /health показывает последнюю реальную ошибку журнала, а удачная запись её снимает
+                        const prevCfgE = SERVERS[SRV];
+                        const badIdE = 'logbad_' + Date.now (), goodIdE = 'loggood_' + Date.now ();
+                        SERVERS[SRV] = { name: 'selftest', allow: false, log_channel: badIdE };
+                        client.channels.cache.set (badIdE, { id: badIdE, send: async () =>
+                        {
+                            const e = new Error ('Missing Permissions'); e.status = 403; throw e;
+                        } });
+                        const r1 = await logTo (badIdE).send ({ content: 'x' });
+                        client.channels.cache.delete (badIdE);
+                        const errE = logLastErrorLine (SRV);
+                        client.channels.cache.set (goodIdE, { id: goodIdE, send: async () => ({}) });
+                        SERVERS[SRV].log_channel = goodIdE;
+                        const r2 = await logTo (goodIdE).send ({ content: 'x' });
+                        client.channels.cache.delete (goodIdE);
+                        const errAfterE = logLastErrorLine (SRV);
+                        SERVERS[SRV] = prevCfgE;
+                        selfCheck ('журнал: неудачная отправка запоминается для /health, а удачная её снимает',
+                            r1 === false && r2 === true && /Missing Permissions/.test (errE) && errAfterE === '',
+                            [r1, r2, errE, errAfterE]);
                     }
                     {
                         // v2.303: журнал и ЛС при нажатии кнопки идут одновременно, а не по очереди
@@ -22845,7 +22891,17 @@ async function netHealthText (m, guildId, viewerId)      // ответ на /hea
     if (guildId && SERVERS[guildId])
     {
         const lc = await logChannelState (guildId);
-        lines.push ('• 📝 Журнал сервера (log_channel): ' + lc.text);
+        lines.push ('• 📝 Журнал сервера (log_channel): ' + lc.text + logLastErrorLine (guildId));
+    }
+    else
+    {
+        // v2.305: /health из ЛС не привязан к серверу -- показываю журнал каждого включённого сервера
+        for (const s of Object.keys (SERVERS))
+        {
+            if (!SERVERS[s] || !SERVERS[s].allow) continue;
+            const lc = await logChannelState (s);
+            lines.push ('• 📝 Журнал сервера «' + (SERVERS[s].name || s) + '» (log_channel): ' + lc.text + logLastErrorLine (s));
+        }
     }
     {
         const dcLine = discordOutageLine ();
