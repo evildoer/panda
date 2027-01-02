@@ -12084,7 +12084,7 @@ async function runSelfTest ()
                     d3.encrypt (Buffer.from ([9]));
                     selfCheck ('шифрование голоса: davey вернул null (кадра нет) -- это не открытый текст',
                         gm.daveFrames === 2 && gm.daveSentPlain === 0 && !gm.davePlainSince &&
-                        gm.daveDropSince > 0 && gm.daveDropFrames === 1,
+                        gm.daveDropSince > 0 && gm.daveDropLast > 0 && gm.daveDropFrames === 1,
                         gm.daveFrames + '/' + gm.daveSentPlain + '/' + gm.daveDropFrames);
                     selfCheck ('шифрование голоса: канал без шифрования (proto 0, downgraded) -- не сбой',
                         daveTroubleOf ({ protocolVersion: 0, downgraded: true, session: { ready: false } }) === '' &&
@@ -12116,12 +12116,16 @@ async function runSelfTest ()
                         selfCheck ('шифрование голоса: человек в канале, но не в группе -- после ожидания тревога',
                             dm.daveMissingAt === td0 && !!tr1 && tr1.key === 'u2' && /в группе нет: u2/.test (tr1.why),
                             tr1 ? tr1.why : 'нет');
-                        const dmD = { connection: connD, daveDropSince: td0, daveDropFrames: 30 };
+                        const dmD = { connection: connD, daveDropSince: td0, daveDropLast: td0 + DAVE_DROP_TROUBLE_MS - 1, daveDropFrames: 30 };
                         const trD1 = daveSendTrouble (dmD, td0 + DAVE_DROP_TROUBLE_MS - 1);
                         const trD2 = daveSendTrouble (dmD, td0 + DAVE_DROP_TROUBLE_MS);
                         selfCheck ('шифрование голоса: короткие отброшенные кадры ждём, долгие -- тревога',
                             trD1 === null && !!trD2 && /отбрасываются/.test (trD2.why),
                             trD2 ? trD2.why : 'нет');
+                        const dmP = { connection: connD, daveDropSince: td0, daveDropLast: td0, daveDropFrames: 30 };
+                        const trP = daveSendTrouble (dmP, td0 + DAVE_DROP_TROUBLE_MS + DAVE_DROP_ACTIVE_MS);
+                        selfCheck ('шифрование голоса: на паузе старые отброшенные кадры не считаются тревогой',
+                            trP === null && dmP.daveDropSince === 0, String (dmP.daveDropSince));
                         dm.daveRejoinTried = 'u2';            // daveRejoin запомнил, из-за кого пересобирал
                         dm.daveMissingAt = 0;
                         daveSendTrouble (dm, td0 + DAVE_KEY_WAIT_MS + 1);
@@ -12152,6 +12156,102 @@ async function runSelfTest ()
                     selfCheck ('шифрование голоса: строки davey о переходе и его сбое доходят до сторожа',
                         wKey > 0 && wm.daveKeyAt === 0 && /Failed to execute transition/.test (wm.daveBadWhat || ''),
                         wm.daveBadWhat || 'пусто');
+                }
+                {
+                    // v2.318: установленные и загруженные @discordjs/voice и davey должны совпадать
+                    // с package.json и package-lock -- чтобы ручная подмена или старое состояние
+                    // node_modules сразу ловились самопроверкой.
+                    const fs = require ('fs');
+                    const path = require ('path');
+                    const readJson = f => JSON.parse (fs.readFileSync (f, 'utf8'));
+                    const partsOf = v => String (v || '').split ('-')[0].split ('.').map (Number);
+                    const cmpVer = (a, b) =>
+                    {
+                        const x = partsOf (a), y = partsOf (b);
+                        for (let i = 0; i < 3; i++)
+                        {
+                            if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0) ? -1 : 1;
+                        }
+                        return 0;
+                    };
+                    const verOk = (ver, spec) =>
+                    {
+                        spec = String (spec || '').trim ();
+                        if (!ver) return false;
+                        if (spec === '' || spec === '*') return true;
+                        if (/^\d/.test (spec)) return ver === spec;
+                        if (spec.charAt (0) === '^')
+                        {
+                            const base = spec.slice (1);
+                            if (cmpVer (ver, base) < 0) return false;
+                            const a = partsOf (ver), b = partsOf (base);
+                            if (b[0] > 0) return a[0] === b[0];
+                            if (b[1] > 0) return a[0] === 0 && a[1] === b[1];
+                            return a[0] === 0 && a[1] === 0 && a[2] === b[2];
+                        }
+                        return false;
+                    };
+                    let voiceCheck = false, daveyCheck = false, why = '';
+                    try
+                    {
+                        const pkgJson = readJson (path.join (__dirname, 'package.json'));
+                        const lock = readJson (path.join (__dirname, 'package-lock.json'));
+                        const lockPkg = name => (lock.packages && lock.packages['node_modules/' + name]) || {};
+                        const lockRoot = (lock.packages && lock.packages['']) || {};
+                        const voiceMod = require ('@discordjs/voice');
+                        let voicePkg = {};
+                        let d = path.dirname (require.resolve ('@discordjs/voice'));
+                        for (let i = 0; i < 6; i++)
+                        {
+                            const f = path.join (d, 'package.json');
+                            if (fs.existsSync (f))
+                            {
+                                const j = readJson (f);
+                                if (j.name === '@discordjs/voice') { voicePkg = j; break; }
+                            }
+                            d = path.dirname (d);
+                        }
+                        const daveyMod = require ('@snazzah/davey');
+                        const daveyPkg = readJson (path.join (path.dirname (require.resolve ('@snazzah/davey')), 'package.json'));
+                        const voiceSpec = String ((pkgJson.dependencies && pkgJson.dependencies['@discordjs/voice']) || '');
+                        const voiceLock = String (lockPkg ('@discordjs/voice').version || '');
+                        const daveyLock = String (lockPkg ('@snazzah/davey').version || '');
+                        const lockRootVoice = String ((lockRoot.dependencies && lockRoot.dependencies['@discordjs/voice']) || '');
+                        voiceCheck = String (voiceMod.version || '') !== '' &&
+                            voiceMod.version === voicePkg.version &&
+                            voicePkg.version === voiceLock &&
+                            verOk (voiceLock, voiceSpec) &&
+                            lockRootVoice === voiceSpec;
+                        const needDavey = String ((voicePkg.dependencies && voicePkg.dependencies['@snazzah/davey']) || '');
+                        let nativeOk = true, nativeDetail = '';
+                        if (process.platform === 'win32' && process.arch === 'x64')
+                        {
+                            const natName = '@snazzah/davey-win32-x64-msvc';
+                            const natEntry = require.resolve (natName);
+                            const natPkg = readJson (path.join (path.dirname (natEntry), 'package.json'));
+                            const natLock = String (lockPkg (natName).version || '');
+                            const natReq = String ((daveyPkg.optionalDependencies && daveyPkg.optionalDependencies[natName]) || '');
+                            const natLoaded = Object.keys (require.cache).some (k => k === natEntry);
+                            nativeOk = natPkg.version === natLock && verOk (natPkg.version, natReq) && natLoaded;
+                            nativeDetail = 'native ' + (natPkg.version || '?') + '/' + (natLock || '?') +
+                                '/' + (natLoaded ? 'загружен' : 'не загружен');
+                        }
+                        daveyCheck = String (daveyMod.VERSION || '') !== '' &&
+                            daveyMod.VERSION === daveyPkg.version &&
+                            daveyPkg.version === daveyLock &&
+                            verOk (daveyLock, needDavey) &&
+                            nativeOk;
+                        why = 'voice ' + (voiceMod.version || '?') + ' / pkg ' + (voicePkg.version || '?') +
+                            ' / lock ' + (voiceLock || '?') + ' / package.json ' + (voiceSpec || '?') +
+                            '; davey ' + (daveyMod.VERSION || '?') + ' / pkg ' + (daveyPkg.version || '?') +
+                            ' / lock ' + (daveyLock || '?') + ' / нужно ' + (needDavey || '?') +
+                            (nativeDetail ? '; ' + nativeDetail : '');
+                    }
+                    catch (e) { why = 'ошибка проверки: ' + oneLine ((e && e.message) || e); }
+                    selfCheck ('голосовая библиотека: загруженная @discordjs/voice совпадает с package.json и package-lock',
+                        voiceCheck, why);
+                    selfCheck ('голосовая библиотека: загруженный davey и нативный модуль совпадают с package-lock',
+                        daveyCheck, why);
                 }
                 {
                     // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
@@ -18771,6 +18871,8 @@ function daveWireDebug (m)
 //      библиотека отдаёт его КАК ЕСТЬ -- такие кадры слушатели выбрасывают, это и есть тишина.
 const DAVE_PLAIN_TROUBLE_MS = 15000;   // столько подряд открытых кадров = уже точно тишина, а не окно смены ключей
 const DAVE_DROP_TROUBLE_MS = 15000;    // столько подряд кадров без ключа (davey их выбрасывает) = тоже тишина
+const DAVE_DROP_GAP_MS = 2000;         // пауза между отброшенными кадрами больше -- считаю заново (пауза/стоп музыки)
+const DAVE_DROP_ACTIVE_MS = 5000;      // кадры идут, только пока последний отброшенный не старше шага сторожа
 
 // Что сейчас в группе ключей: готовность, эпоха, участники (members = null -- сессия не отвечает).
 function daveGroupOf (dave)
@@ -18879,15 +18981,18 @@ function daveGuardWire (m)
             // это длится долго, daveSendTrouble поднимет тревогу (слушатели слышат тишину).
             if (out === null || out === undefined)
             {
-                if (!m.daveDropSince)
+                const nowDrop = Date.now ();
+                if (!m.daveDropSince || (nowDrop - (m.daveDropLast || 0)) > DAVE_DROP_GAP_MS)
                 {
-                    m.daveDropSince = Date.now ();
+                    m.daveDropSince = nowDrop;
                     m.daveDropFrames = 0;
                 }
+                m.daveDropLast = nowDrop;
                 m.daveDropFrames = (m.daveDropFrames || 0) + 1;
                 return out;
             }
             m.daveDropSince = 0;
+            m.daveDropLast = 0;
             m.daveFrames = (m.daveFrames || 0) + 1;
             // в пасстхру библиотека отдаёт тот же кадр; MLS-шифр всегда длиннее и другой
             const plain = !Buffer.isBuffer (out) || out === packet ||
@@ -18973,9 +19078,19 @@ function daveSendTrouble (m, now)
     const dropSince = Number (m.daveDropSince) || 0;
     if (dropSince)
     {
-        if ((now - dropSince) < DAVE_DROP_TROUBLE_MS) return null;
-        return { why: 'кадры шифрования отбрасываются (' + (m.daveDropFrames || 0) +
-            ' подряд) -- ключа для шифрования нет, слушатели слышат тишину', wait: 0 };
+        const dropLast = Number (m.daveDropLast) || 0;
+        // кадры идут, только пока последний отброшенный кадр свежий: на паузе/стопе счёт сбрасываю
+        if (!dropLast || (now - dropLast) >= DAVE_DROP_ACTIVE_MS)
+        {
+            m.daveDropSince = 0;
+            m.daveDropLast = 0;
+        }
+        else
+        {
+            if ((now - dropSince) < DAVE_DROP_TROUBLE_MS) return null;
+            return { why: 'кадры шифрования отбрасываются (' + (m.daveDropFrames || 0) +
+                ' подряд) -- ключа для шифрования нет, слушатели слышат тишину', wait: 0 };
+        }
     }
 
     // 2) человек в канале, а в группе ключей его нет -- он не расшифрует ничего
@@ -19033,10 +19148,11 @@ function daveRejoin (g, why, now, key = '')
     m.davePlainFrames = 0;
     m.daveDropSince = 0;                     // и отброшенных кадров (без ключа)
     m.daveDropFrames = 0;
+    m.daveDropLast = 0;
     m.daveMissingAt = 0;
     m.daveFrameSaid = 0;
     m.daveRejoinPending = true;              // это наша пересборка: joinVoiceNow не забывает, кого уже ждали
-    m.daveRejoinTried = key || '';
+    if (key) m.daveRejoinTried = key;        // пересборка из-за другого сбоя не забывает, кого уже ждали
     m.daveNoHelpKey = '';
     if (!m.daveWarnAt || (now - m.daveWarnAt) >= DAVE_WARN_GAP_MS)
     {
@@ -19123,6 +19239,7 @@ function daveWatchRun (now)
             m.davePlainFrames = 0;
             m.daveDropSince = 0;
             m.daveDropFrames = 0;
+            m.daveDropLast = 0;
             m.daveMissingAt = 0;
             continue;
         }
@@ -24176,6 +24293,7 @@ function joinVoiceNow (guildId, voiceChannel, guild, reason = '')
         m.davePlainFrames = 0;
         m.daveDropSince = 0;
         m.daveDropFrames = 0;
+        m.daveDropLast = 0;
         m.daveMissingAt = 0;
         m.daveFrameSaid = 0;
         if (!m.daveRejoinPending)             // обычный вход (не пересборка сторожа) -- забываем старые попытки
