@@ -2085,7 +2085,7 @@ function wsQuietInstall ()
 {
     let WS = null;
     try { WS = require ('ws'); } catch (e) { return false; }
-    if (!WS || !WS.prototype || WS.__pandamiaQuiet) return false;
+    if (!WS || !WS.prototype || WS.__wsQuietPatched) return false;
     const origEmit = WS.prototype.emit;
     WS.prototype.emit = function (type, ...args)
     {
@@ -2096,7 +2096,7 @@ function wsQuietInstall ()
         }
         return origEmit.apply (this, [type, ...args]);
     };
-    WS.__pandamiaQuiet = true;
+    WS.__wsQuietPatched = true;
     return true;
 }
 const WS_QUIET_ON = wsQuietInstall ();
@@ -18614,8 +18614,8 @@ function daveWatchMembers (server, oldState, newState)
 function daveWireDebug (m)
 {
     const c = m && m.connection;
-    if (!c || c.__pandaDave) return;
-    c.__pandaDave = true;
+    if (!c || c.__daveDebugPatched) return;
+    c.__daveDebugPatched = true;
     c.on ('debug', msg =>
     {
         const line = String (msg || '');
@@ -18745,8 +18745,8 @@ function daveSilenceFrame (p)
 function daveGuardWire (m)
 {
     const dave = daveSessionOf (m);
-    if (!dave || typeof dave.encrypt !== 'function' || dave.__pandaGuard) return;
-    dave.__pandaGuard = true;
+    if (!dave || typeof dave.encrypt !== 'function' || dave.__encryptGuard) return;
+    dave.__encryptGuard = true;
     if (typeof m.daveFrames !== 'number') m.daveFrames = 0;
     if (typeof m.daveSentPlain !== 'number') m.daveSentPlain = 0;
     const enc = dave.encrypt;
