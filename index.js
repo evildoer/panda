@@ -12076,6 +12076,72 @@ async function runSelfTest ()
                     daveGuardAttach (gm);
                     selfCheck ('шифрование голоса: повторная установка не добавляет второй обработчик',
                         connG.listenerCount ('stateChange') === 1, connG.listenerCount ('stateChange'));
+                    // v2.316: новый davey при отсутствии ключа возвращает null (кадр отброшен) -- это не открытый текст
+                    const d3 = mkDaveG (3);
+                    d3.encrypt = () => null;
+                    connG.state = { status: 'ready', networking: { state: { dave: d3 } } };
+                    daveGuardAttach (gm);
+                    d3.encrypt (Buffer.from ([9]));
+                    selfCheck ('шифрование голоса: davey вернул null (кадра нет) -- это не открытый текст',
+                        gm.daveFrames === 2 && gm.daveSentPlain === 0 && !gm.davePlainSince,
+                        gm.daveFrames + '/' + gm.daveSentPlain);
+                    selfCheck ('шифрование голоса: канал без шифрования (proto 0, downgraded) -- не сбой',
+                        daveTroubleOf ({ protocolVersion: 0, downgraded: true, session: { ready: false } }) === '' &&
+                        daveTroubleOf ({ protocolVersion: 1, downgraded: true, session: { ready: true } }).length > 0);
+                }
+                {
+                    // v2.316: человек в канале, но не в группе ключей: первый раз ждём и пересобираем,
+                    // а если после пересборки его всё равно нет -- больше подключение из-за него не рвём.
+                    const EventEmitter = require ('events');
+                    const chIdD = 'selftest_dave_ch';
+                    const hadChD = client.channels.cache.has (chIdD);
+                    const prevChD = client.channels.cache.get (chIdD);
+                    const roomMem = ids => new Map (ids.map (id => [id, { user: { id, bot: false } }]));
+                    const fakeChD = { id: chIdD, members: { values: () => roomMem (['u1', 'u2']).values () } };
+                    client.channels.cache.set (chIdD, fakeChD);
+                    try
+                    {
+                        const connD = new EventEmitter ();
+                        connD.joinConfig = { channelId: chIdD };
+                        const sessD = { ready: true, epoch: 2, getUserIds: () => ['bot', 'u1'] };
+                        connD.state = { status: 'ready', networking: { state: { dave: { protocolVersion: 1, session: sessD } } } };
+                        const dm = { connection: connD, daveMissingAt: 0, daveRejoinTried: '', daveNoHelpKey: '' };
+                        const td0 = 1000000;
+                        daveSendTrouble (dm, td0);
+                        const tr1 = daveSendTrouble (dm, td0 + DAVE_KEY_WAIT_MS);
+                        selfCheck ('шифрование голоса: человек в канале, но не в группе -- после ожидания тревога',
+                            dm.daveMissingAt === td0 && !!tr1 && tr1.key === 'u2' && /в группе нет: u2/.test (tr1.why),
+                            tr1 ? tr1.why : 'нет');
+                        dm.daveRejoinTried = 'u2';            // daveRejoin запомнил, из-за кого пересобирал
+                        dm.daveMissingAt = 0;
+                        daveSendTrouble (dm, td0 + DAVE_KEY_WAIT_MS + 1);
+                        const s2 = daveSendTrouble (dm, td0 + DAVE_KEY_WAIT_MS * 2 + 2);
+                        selfCheck ('шифрование голоса: повторный вход не помог -- второй раз не пересобираем',
+                            s2 === null && dm.daveNoHelpKey === 'u2', dm.daveNoHelpKey);
+                        fakeChD.members = { values: () => roomMem (['u1']).values () };
+                        daveSendTrouble (dm, td0 + 500000);
+                        selfCheck ('шифрование голоса: человек ушёл из канала -- память о пересборке сброшена',
+                            dm.daveRejoinTried === '' && dm.daveNoHelpKey === '', dm.daveRejoinTried + '/' + dm.daveNoHelpKey);
+                    }
+                    finally
+                    {
+                        if (hadChD) client.channels.cache.set (chIdD, prevChD);
+                        else client.channels.cache.delete (chIdD);
+                    }
+                }
+                {
+                    // v2.316: строки нового davey о переходе ключей тоже видны сторожу
+                    const EventEmitter = require ('events');
+                    const connW = new EventEmitter ();
+                    const wm = { connection: connW, daveSaid: 1, daveKeyAt: 0 };
+                    daveWireDebug (wm);
+                    connW.emit ('debug', '[DAVE] Transition executed (v1 -> v1, id: 3)');
+                    const wKey = wm.daveKeyAt;
+                    wm.daveKeyAt = 0;
+                    connW.emit ('debug', '[DAVE] Failed to execute transition 4: boom');
+                    selfCheck ('шифрование голоса: строки davey о переходе и его сбое доходят до сторожа',
+                        wKey > 0 && wm.daveKeyAt === 0 && /Failed to execute transition/.test (wm.daveBadWhat || ''),
+                        wm.daveBadWhat || 'пусто');
                 }
                 {
                     // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
@@ -18589,8 +18655,10 @@ function daveTroubleOf (dave)
     try { reinit = !!dave.reinitializing; } catch (e) { }
     try { degraded = !!dave.downgraded; } catch (e) { }
     try { if (dave.session) ready = !!dave.session.ready; } catch (e) { }
-    if (degraded) return 'шифрование голоса снизилось до обычного';
+    // v2.316: сначала проверяю, включено ли шифрование вообще: новый davey при proto 0 сразу
+    // ставит downgraded=true, и для обычного канала без шифрования это не сбой.
     if (!proto) return '';                 // канал без шифрования -- смотреть нечего
+    if (degraded) return 'шифрование голоса снизилось до обычного';
     if (reinit) return 'шифрование голоса пересобирается и не может';
     if (pending) return 'смена ключей шифрования не завершилась';
     if (!ready) return 'сессия шифрования голоса не готова';
@@ -18666,13 +18734,13 @@ function daveWireDebug (m)
                 else
                     console.log ('[' + (d()) + '] [music] шифрование голоса: выключено (канал без шифрования)');
             }
-            if (/MLS (commit|welcome) processed|Transition executed|Preparing for epoch/.test (what))
+            if (/MLS (commit|welcome) processed|Transition executed|Preparing for epoch|Preparing for transition/.test (what))
             {
                 m.daveKeyAt = Date.now ();
                 m.daveKeyWhat = what;
                 return;
             }
-            if (/MLS (commit|welcome) errored|Invalidating transition|Session downgraded|No session available/.test (what))
+            if (/MLS (commit|welcome) errored|Failed to (?:prepare|execute) transition|Invalidating transition|Session downgraded|No session available/.test (what))
             {
                 m.daveKeyAt = 0;
                 m.daveBadWhat = what;
@@ -18792,6 +18860,9 @@ function daveGuardWire (m)
             let proto = 0;
             try { proto = Number (dave.protocolVersion) || 0; } catch (e) { proto = 0; }
             if (!proto || daveSilenceFrame (packet)) return out;      // шифрование не нужно (или это тишина)
+            // v2.316: новый davey при отсутствии ключа возвращает null -- библиотека такой кадр
+            // выбрасывает. Это не открытый текст: в счётчике "без шифрования" его не считаю.
+            if (out === null || out === undefined) return out;
             m.daveFrames = (m.daveFrames || 0) + 1;
             // в пасстхру библиотека отдаёт тот же кадр; MLS-шифр всегда длиннее и другой
             const plain = !Buffer.isBuffer (out) || out === packet ||
@@ -18874,19 +18945,39 @@ function daveSendTrouble (m, now)
 
     // 2) человек в канале, а в группе ключей его нет -- он не расшифрует ничего
     const missing = daveMissingPeople (m);
-    if (!missing || !missing.length) { m.daveMissingAt = 0; return null; }
+    if (!missing || !missing.length)
+    {
+        m.daveMissingAt = 0;
+        m.daveRejoinTried = '';                 // состав сошёлся -- в следующий раз пересобирать можно
+        m.daveNoHelpKey = '';
+        return null;
+    }
     if (!m.daveMissingAt) m.daveMissingAt = now;            // заметил впервые -- даю ключам дойти
     if ((now - m.daveMissingAt) < DAVE_KEY_WAIT_MS) return null;
+    const missKey = missing.slice ().sort ().join (',');
+    // v2.316: тот же человек остался вне группы и после пересборки -- значит, вход не помогает
+    // (например, его клиент сам не входит в группу ключей). Больше подключение из-за него не рву.
+    if (m.daveRejoinTried && m.daveRejoinTried === missKey)
+    {
+        if (m.daveNoHelpKey !== missKey)
+        {
+            m.daveNoHelpKey = missKey;
+            console.log ('[' + (d()) + '] [music] шифрование голоса: в группе ключей по-прежнему нет: ' +
+                missing.slice (0, 3).join (', ') + ' -- повторный вход не помог, больше не пересобираю подключение ' +
+                '(музыка идёт; этот слушатель может не слышать)');
+        }
+        return null;
+    }
     const grp = daveGroupOf (dave);
     return { why: 'в канале ' + daveRoomPeople (m).length + ' человек, а в группе ключей ' +
         ((grp.members && grp.members.length) || 0) + ' -- в группе нет: ' + missing.slice (0, 3).join (', '),
-        wait: 0 };
+        wait: 0, key: missKey };
 }
 
 // Пересборка голосового подключения: выйти и войти заново -- это и есть новое рукопожатие шифрования.
 // Место в треке и очередь помню (destroyMusic кладёт текущий трек в seekTrack), в счёт обрывов не пишу:
 // сеть тут ни при чём.
-function daveRejoin (g, why, now)
+function daveRejoin (g, why, now, key = '')
 {
     const m = $music[g];
     if (!m || !m.connection) return false;
@@ -18907,6 +18998,9 @@ function daveRejoin (g, why, now)
     m.davePlainFrames = 0;
     m.daveMissingAt = 0;
     m.daveFrameSaid = 0;
+    m.daveRejoinPending = true;              // это наша пересборка: joinVoiceNow не забывает, кого уже ждали
+    m.daveRejoinTried = key || '';
+    m.daveNoHelpKey = '';
     if (!m.daveWarnAt || (now - m.daveWarnAt) >= DAVE_WARN_GAP_MS)
     {
         m.daveWarnAt = now;
@@ -18914,7 +19008,8 @@ function daveRejoin (g, why, now)
             'Музыка шла, а в канале могла быть тишина: плеер считает, что всё в порядке, а слушатели не слышат -- ' +
             'так ломается шифрование голоса, когда в канале меняется состав.\n' +
             'Пересобрал голосовое подключение сам' + (atSec ? ', продолжаю с ' + fmtDur (atSec) : '') +
-            ' -- очередь и счёт целы.\n_Если так бывает часто -- это известная беда библиотеки голоса 0.19.x, её лечит обновление._')
+            ' -- очередь и счёт целы.\n_Если так бывает часто -- проверь, что библиотека голоса обновлена (@discordjs/voice и davey): ' +
+            'в свежих сборках исправлены ошибки состава группы ключей._')
             .catch (() => { });
     }
     try { destroyMusic (g, {}); }
@@ -18969,6 +19064,7 @@ function daveHealthLine (m, now = Date.now ())
         (grp.members ? '; группа ключей: ' + grp.members.length +
             (grp.epoch >= 0 ? ' (epoch ' + grp.epoch + ')' : '') +
             ', в канале: ' + daveRoomPeople (m).length : '') +
+        (m.daveNoHelpKey ? '; в группе ключей нет: ' + m.daveNoHelpKey + ' (повторный вход не помог)' : '') +
         (m.daveFrames ? '; кадров отправлено: ' + m.daveFrames +
             ' (открытых: ' + (m.daveSentPlain || 0) + ')' : '');
 }
@@ -19010,7 +19106,7 @@ function daveWatchRun (now)
         m.daveHealAt = now;
         m.daveBad.healed = true;
         voiceWatchNote ('heal', trouble.why);                 // в /health: настоящая беда, а не шум
-        daveRejoin (g, trouble.why, now);
+        daveRejoin (g, trouble.why, now, trouble.key || '');
     }
 }
 
@@ -24040,6 +24136,12 @@ function joinVoiceNow (guildId, voiceChannel, guild, reason = '')
         m.davePlainFrames = 0;
         m.daveMissingAt = 0;
         m.daveFrameSaid = 0;
+        if (!m.daveRejoinPending)             // обычный вход (не пересборка сторожа) -- забываем старые попытки
+        {
+            m.daveRejoinTried = '';
+            m.daveNoHelpKey = '';
+        }
+        m.daveRejoinPending = false;
         daveWireDebug (m);                    // слушаю строки библиотеки о шифровании (только [DAVE])
         daveGuardAttach (m);                  // и смотрю на каждый уходящий кадр: зашифрован ли он (сразу на Ready)
 
