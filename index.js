@@ -11490,6 +11490,43 @@ async function runSelfTest ()
                         finally { delete $db[DSRV]; }
                     }
                     {
+                        // v2.312: замок няньки занимается атомарно (настоящий claimSupervisorLock в отдельных процессах)
+                        const fsT = require ('fs'), osT = require ('os'), pathT = require ('path');
+                        const td = fsT.mkdtempSync (pathT.join (osT.tmpdir (), 'pandamia-sup-'));
+                        const supPath = pathT.join (__dirname, 'supervisor.js');
+                        const claimScript = 'const s = require (' + JSON.stringify (supPath) + ');' +
+                            'const fs = require (\'fs\'); const r = s.claimSupervisorLock ();' +
+                            'let lock = \'\'; try { lock = fs.readFileSync (s.supLockFile (), \'utf8\'); } catch (e) {}' +
+                            'process.stdout.write (JSON.stringify ({ pid: process.pid, r: r, lock: lock }));' +
+                            'setTimeout (() => process.exit (0), 1200);';
+                        const claimOne = () => new Promise (res =>
+                        {
+                            let out = '';
+                            const cp = spawn (process.execPath, ['-e', claimScript], { windowsHide: true,
+                                env: Object.assign ({}, process.env, { PANDAMIA_SUPERVISOR_LIB: '1',
+                                    PANDAMIA_SUPERVISOR_LOG: pathT.join (td, 'test.log') }) });
+                            cp.stdout.on ('data', d => { out += String (d); });
+                            cp.on ('close', () => { try { res (JSON.parse (out)); } catch (e) { res (null); } });
+                            cp.on ('error', () => res (null));
+                        });
+                        try
+                        {
+                            const [a, b] = await Promise.all ([claimOne (), claimOne ()]);
+                            const winners = [a, b].filter (x => x && x.r === '');
+                            const busy = [a, b].filter (x => x && x.r && x.r !== '');
+                            selfCheck ('супервизор: из двух одновременных замок занимает только один',
+                                !!a && !!b && winners.length === 1 && busy.length === 1 &&
+                                winners[0].lock === String (winners[0].pid), [a, b]);
+                            // замок с мёртвым pid (процесс уже вышел) занимается заново
+                            const deadPid = (a && a.pid) || 999999;
+                            fsT.writeFileSync (pathT.join (td, 'supervisor.pid'), String (deadPid));
+                            const c = await claimOne ();
+                            selfCheck ('супервизор: замок с мёртвым pid занимается заново',
+                                !!c && c.r === '' && c.lock === String (c.pid), c);
+                        }
+                        finally { try { fsT.rmSync (td, { recursive: true, force: true }); } catch (e) { } }
+                    }
+                    {
                         // v2.299: весь обработчик voiceStateUpdate на синтетике: вход и выключение
                         // микрофона; снимок берётся сразу, строки идут в журнал при log_voice_events
                         const prevCfgH = SERVERS[SRV];

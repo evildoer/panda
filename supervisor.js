@@ -472,17 +472,25 @@ function restartWatchTick ()
     if (!askBotToStop ()) log ('замок бота пока не прочитан -- попробую ещё раз через пару секунд');
 }
 
-const supBusy = claimSupervisorLock ();
-if (supBusy)
+// PANDAMIA_SUPERVISOR_LIB=1 -- только выдать функции наружу, без запуска бота (для самопроверки).
+if (process.env.PANDAMIA_SUPERVISOR_LIB === '1')
 {
-    log (supBusy + ' -- выхожу; бот при этом играет, и останавливать его не нужно');
-    process.exit (0);
+    module.exports = {claimSupervisorLock, supLockFile, readLockPid, processAlive};
 }
-process.on ('exit', () => { try { if (readRestartRequestPid () === process.pid) fsMod.unlinkSync (restartRequestFile ()); } catch (e) {} });
-const restartWatch = setInterval (restartWatchTick, 500);
-if (restartWatch.unref) restartWatch.unref ();
-log ('PANDAMIA супервизор: держу бота запущенным. Ctrl+C -- остановить обоих (бот выйдет по-хорошему, очередь и позиция целы).');
-log ('правило: упадёт бот -- подниму его сам (паузы 2, 5, 15, 30, 60 с); закроют вручную (код 0) -- не поднимаю; меня снимут грубо -- бот доиграет без присмотра, а следующий `node .` вернёт меня к нему (остановить: `node . stop`).');
-const liveBot = botLockPid ();
-if (liveBot) adoptBot (liveBot);
-else start (false);
+else
+{
+    const supBusy = claimSupervisorLock ();
+    if (supBusy)
+    {
+        log (supBusy + ' -- выхожу; бот при этом играет, и останавливать его не нужно');
+        process.exit (0);
+    }
+    process.on ('exit', () => { try { if (readRestartRequestPid () === process.pid) fsMod.unlinkSync (restartRequestFile ()); } catch (e) {} });
+    const restartWatch = setInterval (restartWatchTick, 500);
+    if (restartWatch.unref) restartWatch.unref ();
+    log ('PANDAMIA супервизор: держу бота запущенным. Ctrl+C -- остановить обоих (бот выйдет по-хорошему, очередь и позиция целы).');
+    log ('правило: упадёт бот -- подниму его сам (паузы 2, 5, 15, 30, 60 с); закроют вручную (код 0) -- не поднимаю; меня снимут грубо -- бот доиграет без присмотра, а следующий `node .` вернёт меня к нему (остановить: `node . stop`).');
+    const liveBot = botLockPid ();
+    if (liveBot) adoptBot (liveBot);
+    else start (false);
+}
