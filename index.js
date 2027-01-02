@@ -2891,6 +2891,38 @@ if (process.argv.slice (2).some (_a => /^compact$/i.test (_a)))
     try { _code = dbCompactCli (); } catch (e) { console.log ('[compact] ошибка: ' + ((e && e.message) || e)); }
     $cliDone (_code);
 }
+// v2.320: точность таймера Windows. В Node на Windows setTimeout шагает по 15,6 мс (64 Гц),
+// поэтому 20-мс кадры звука уходят неровно (15/31 мс) и музыка дёргается. Прошу у Windows
+// разрешение таймера 1 мс на процесс бота (winmm.dll через koffi) -- только на Windows.
+const $winTimer = { tried: false, ok: false, why: '' };
+function winTimerResolutionRaise ()
+{
+    if ($winTimer.tried) return $winTimer.ok;
+    $winTimer.tried = true;
+    if (process.platform !== 'win32') { $winTimer.why = 'не Windows'; return false; }
+    try
+    {
+        const koffi = require ('koffi');
+        const winmm = koffi.load ('winmm.dll');
+        const timeBeginPeriod = winmm.func ('unsigned int __stdcall timeBeginPeriod(unsigned int period)');
+        const rc = timeBeginPeriod (1);
+        if (rc !== 0) { $winTimer.why = 'timeBeginPeriod(1) вернул код ' + rc; return false; }
+        $winTimer.ok = true;
+        try
+        {
+            const timeEndPeriod = winmm.func ('unsigned int __stdcall timeEndPeriod(unsigned int period)');
+            process.once ('exit', () => { try { timeEndPeriod (1); } catch (e) { } });
+        }
+        catch (e) { }
+        return true;
+    }
+    catch (e)
+    {
+        $winTimer.why = String ((e && e.message) || e).replace (/\s+/g, ' ');
+        return false;
+    }
+}
+
 // v2.267: отбивки начала и конца служебной сводки запуска. В длинном логе запуска (база, музыка,
 // сеть, права, конфиг) теперь видно, где он начинается и где кончается; дальше идут живые события.
 function startupSummaryBanner (phase)
@@ -2925,7 +2957,16 @@ function startupSummaryBanner (phase)
 
 // v2.220: `node . selftest` -- самопроверка, а не запуск: стартовый досмотр базы (проверка, копия
 // с датой, чистка старых копий) пропускаю -- при самопроверке база не читается и не трогается.
+if (BOT_RUN && process.platform === 'win32')
+{
+    const _wtOk = winTimerResolutionRaise ();
+    if (!_wtOk)
+        console.error ('[' + (d()) + '] [music] точность таймера Windows не поднялась (' +
+            ($winTimer.why || 'причина неизвестна') + ') -- кадры звука могут идти рывками');
+}
 if (BOT_RUN) startupSummaryBanner ('start');
+if (BOT_RUN && process.platform === 'win32' && $winTimer.ok)
+    console.log ('[' + (d()) + '] [music] точность таймера Windows: 1 мс -- кадры звука идут ровно по 20 мс');
 // v2.297: `node . config --check` тоже только читает: без копий базы и журнала WAL.
 if (!CLI_SELFTEST && !CLI_DOCTOR && !CLI_CONFIG_CHECK) dbStartupGuard ();
 if (BOT_RUN)      // v2.198: включаю WAL только боту -- консольные команды базу не переключают
@@ -12271,6 +12312,15 @@ async function runSelfTest ()
                         JSON.parse (doneTiny.raw).ID === '42' && JSON.parse (doneTiny.raw).Z === 5);
                     const doneSame = configCommentsApply (doneTiny.raw, exTinyRaw);
                     selfCheck ('config: когда файл уже как эталон -- не трогаем', doneSame.changed === false);
+                }
+                {
+                    // v2.320: на Windows таймер процесса должен тикать 1 мс, иначе 20-мс кадры
+                    // звука идут пачками (15/31 мс) и музыка дёргается.
+                    let wt = false;
+                    try { wt = winTimerResolutionRaise (); } catch (e) { wt = false; }
+                    selfCheck ('звук: на Windows таймер процесса поднят до 1 мс (ровные кадры по 20 мс)',
+                        process.platform !== 'win32' || wt,
+                        process.platform + ' / ' + ($winTimer.why || 'ок'));
                 }
             }
             catch (e) { selfTestFail++; console.log ('  СБОЙ исключение в проверке владельца: ' + oneLine ((e && e.message) || e)); }
