@@ -3128,39 +3128,45 @@ async function db (server, namespace, id, value = undefined, item = undefined)
 {
     if (id === '!!!WIPE!!!')
         return await $db[server][namespace].clear();
-    else
+    // Все операции одного ключа идут цепочкой: два одновременных вызова больше
+    // не затирают друг друга и не меняются местами.
+    return await dbQueued (server + ':' + namespace + ':' + id, async () =>
+    {
         if (item === undefined)
+        {
             if (value === undefined)
                 return await $db[server][namespace].get (id);
-            else
-                if (value === null)
-                    return await $db[server][namespace].delete (id);
-                else
-                    return await $db[server][namespace].set (id, value);
-        else
-            // Чтение, правка и запись одного поля идут цепочкой по ключу: два одновременных
-            // вызова с разными полями больше не затирают друг друга.
-            return await dbQueued (server + ':' + namespace + ':' + id, async () =>
-            {
-                let obj = await $db[server][namespace].get (id);
-                if (!obj || typeof obj !== 'object') obj = {};
-                if (value === undefined)
-                    return obj[item];
-                else
-                    if (value === null)
-                    {
-                        delete obj[item];
-                        if (Object.keys(obj).length)
-                            return await $db[server][namespace].set (id, obj);
-                        else
-                            return await $db[server][namespace].delete (id);
-                    }
-                    else
-                    {
-                        obj[item] = value;
-                        return await $db[server][namespace].set (id, obj);
-                    }
-            });
+            if (value === null)
+                return await $db[server][namespace].delete (id);
+            return await $db[server][namespace].set (id, value);
+        }
+        let obj = await $db[server][namespace].get (id);
+        if (!obj || typeof obj !== 'object') obj = {};
+        if (value === undefined)
+            return obj[item];
+        if (value === null)
+        {
+            delete obj[item];
+            if (Object.keys (obj).length)
+                return await $db[server][namespace].set (id, obj);
+            return await $db[server][namespace].delete (id);
+        }
+        obj[item] = value;
+        return await $db[server][namespace].set (id, obj);
+    });
+}
+
+// Прочитать, изменить и записать ключ целиком -- одной операцией в цепочке ключа.
+async function dbUpdate (server, namespace, id, fn)
+{
+    return await dbQueued (server + ':' + namespace + ':' + id, async () =>
+    {
+        const cur = await $db[server][namespace].get (id);
+        const next = await fn (cur);
+        if (next === undefined) return cur;
+        if (next === null) return await $db[server][namespace].delete (id);
+        return await $db[server][namespace].set (id, next);
+    });
 }
 
 // v2.276: закрытый сокет голоса при переподключении -- не поломка: только строка в лог, без файла сбоя.
@@ -6268,11 +6274,13 @@ async function banHistoryAdd (server, uid, kind)
     {
         const days = banHistoryDays (server);
         const cut = days ? Date.now () - days * 86400000 : 0;
-        let rec = await db (server, 'banHistory', uid);
-        let events = (rec && Array.isArray (rec.events)) ? rec.events : [];
-        events.push ({ at: Date.now (), kind: kind });
-        events = events.filter (e => e && typeof e.at === 'number' && e.at >= cut).slice (-200);
-        await db (server, 'banHistory', uid, { at: Date.now (), events: events });
+        await dbUpdate (server, 'banHistory', uid, rec =>
+        {
+            let events = (rec && Array.isArray (rec.events)) ? rec.events : [];
+            events.push ({ at: Date.now (), kind: kind });
+            events = events.filter (e => e && typeof e.at === 'number' && e.at >= cut).slice (-200);
+            return { at: Date.now (), events: events };
+        });
     }
     catch (e) { console.error ('[ban] не смог записать историю ' + uid + ': ' + oneLine (e.message)); }
 }
@@ -11435,6 +11443,49 @@ async function runSelfTest ()
                             const res = store.get ('rec1');
                             selfCheck ('база: параллельная запись двух полей в один ключ не затирает первое',
                                 !!res && res.fieldA === 'valA' && res.fieldB === 'valB', res);
+                        }
+                        finally { delete $db[DSRV]; }
+                    }
+                    {
+                        // v2.311: записи одного ключа целиком не меняются местами (медленная первая не обгоняется)
+                        const DSRV = '__selftest_db2__';
+                        const store = new Map ();
+                        $db[DSRV] = {
+                            testNs: {
+                                get: async id => store.get (id),
+                                set: async (id, v) => { if (v === 'first') await new Promise (r => setTimeout (r, 30)); store.set (id, v); },
+                                delete: async id => { store.delete (id); },
+                            },
+                        };
+                        try
+                        {
+                            await Promise.all ([
+                                db (DSRV, 'testNs', 'rec1', 'first'),
+                                db (DSRV, 'testNs', 'rec1', 'second'),
+                            ]);
+                            selfCheck ('база: записи одного ключа целиком не меняются местами',
+                                store.get ('rec1') === 'second', store.get ('rec1'));
+                        }
+                        finally { delete $db[DSRV]; }
+                    }
+                    {
+                        // v2.311: два одновременных события истории наказаний оба попадают в запись
+                        const DSRV = '__selftest_db3__';
+                        const store = new Map ();
+                        $db[DSRV] = {
+                            banHistory: {
+                                get: async id => { await new Promise (r => setTimeout (r, 10)); return store.get (id); },
+                                set: async (id, v) => { store.set (id, JSON.parse (JSON.stringify (v))); },
+                                delete: async id => { store.delete (id); },
+                            },
+                        };
+                        try
+                        {
+                            await Promise.all ([banHistoryAdd (DSRV, 'u1', 'ban'), banHistoryAdd (DSRV, 'u1', 'exit')]);
+                            const rec = store.get ('u1');
+                            const kinds = (rec && Array.isArray (rec.events) ? rec.events : []).map (e => e.kind).sort ().join (',');
+                            selfCheck ('база: два одновременных события истории наказаний не теряются',
+                                kinds === 'ban,exit', kinds);
                         }
                         finally { delete $db[DSRV]; }
                     }
