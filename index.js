@@ -19055,11 +19055,11 @@ function audioDiagNote (m)
     try
     {
         const now = Number (process.hrtime.bigint ()) / 1e6;
-        const d = m.audioDiag || (m.audioDiag = { winAt: now, winN: 0, winMaxGap: 0, last: 0, durLast: -1 });
-        if (d.last) { const g = now - d.last; if (g > d.winMaxGap) d.winMaxGap = g; }
-        d.last = now;
-        d.winN++;
-        const winMs = now - d.winAt;
+        const dg = m.audioDiag || (m.audioDiag = { winAt: now, winN: 0, winMaxGap: 0, last: 0, durLast: -1 });
+        if (dg.last) { const g = now - dg.last; if (g > dg.winMaxGap) dg.winMaxGap = g; }
+        dg.last = now;
+        dg.winN++;
+        const winMs = now - dg.winAt;
         if (winMs < 5000) return;
         audioDiagUdpWrap (m, now);
         let st = null, udp = null, ping = null, status = '?', dur = -1;
@@ -19073,8 +19073,8 @@ function audioDiagNote (m)
             dur = Number (res && res.playbackDuration) || 0;
         }
         catch (e) { dur = -1; }
-        const durDelta = (d.durLast >= 0 && dur >= 0) ? Math.round (dur - d.durLast) : -1;
-        d.durLast = dur;
+        const durDelta = (dg.durLast >= 0 && dur >= 0) ? Math.round (dur - dg.durLast) : -1;
+        dg.durLast = dur;
         let u = null;
         try { u = udp && udp.__audioDiag; } catch (e) { }
         let rem = '';
@@ -19091,8 +19091,8 @@ function audioDiagNote (m)
             lagMax = Math.round (Number (lag.max) / 1e6 * 10) / 10;
             lag.reset ();
         }
-        console.log ('[' + (d()) + '] [audio-diag] кадры ' + d.winN + '/' + Math.round (winMs) +
-            ' мс (макс. пауза ' + d.winMaxGap.toFixed (1) + ' мс); плеер ' + status +
+        console.log ('[' + (d()) + '] [audio-diag] кадры ' + dg.winN + '/' + Math.round (winMs) +
+            ' мс (макс. пауза ' + dg.winMaxGap.toFixed (1) + ' мс); плеер ' + status +
             ', звук +' + durDelta + ' мс' +
             (u ? '; UDP ' + u.winN + ' (макс. ' + u.winMaxGap.toFixed (1) + ' мс, ' +
                 Math.round (u.winBytes / 1024) + ' КБ, ошибок ' + u.winErrs + ')' : '; UDP нет данных') +
@@ -19100,9 +19100,9 @@ function audioDiagNote (m)
             ' / ws ' + (ping && typeof ping.ws === 'number' ? Math.round (ping.ws) + ' мс' : '?') +
             '; event loop макс. ' + (lagMax >= 0 ? lagMax + ' мс' : '?') +
             (rem ? '; сервер ' + rem : ''));
-        d.winAt = now;
-        d.winN = 0;
-        d.winMaxGap = 0;
+        dg.winAt = now;
+        dg.winN = 0;
+        dg.winMaxGap = 0;
         if (u) { u.winAt = now; u.winN = 0; u.winBytes = 0; u.winMaxGap = 0; u.winErrs = 0; }
     }
     catch (e) { }
