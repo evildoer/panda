@@ -19006,112 +19006,6 @@ function daveSilenceFrame (p)
     return !!p && p.length === 3 && p[0] === 0xf8 && p[1] === 0xff && p[2] === 0xfe;
 }
 
-// v2.321 (временная диагностика звука): раз в 5 с пишу в лог, с каким ритмом реально идут
-// кадры на пути плеер -> шифрование -> UDP, не тормозит ли event loop, какой ping у голоса
-// и какой адрес голосового сервера. Поможет отделить проблему бота от сети/клиентов.
-let $audioLagMon = null;
-function audioLagMonitor ()
-{
-    if ($audioLagMon !== null) return $audioLagMon || null;
-    try
-    {
-        const ph = require ('perf_hooks');
-        if (typeof ph.monitorEventLoopDelay === 'function')
-        {
-            $audioLagMon = ph.monitorEventLoopDelay ({ resolution: 10 });
-            $audioLagMon.enable ();
-            return $audioLagMon;
-        }
-    }
-    catch (e) { }
-    $audioLagMon = false;
-    return null;
-}
-function audioDiagUdpWrap (m, now)
-{
-    let udp = null;
-    try
-    {
-        const st = m.connection && m.connection.state && m.connection.state.networking &&
-            m.connection.state.networking.state;
-        udp = st && st.udp;
-    }
-    catch (e) { udp = null; }
-    if (!udp || udp.__audioDiag || typeof udp.send !== 'function') return;
-    const orig = udp.send.bind (udp);
-    const u = udp.__audioDiag = { winAt: now, winN: 0, winBytes: 0, winMaxGap: 0, winErrs: 0, last: 0 };
-    udp.send = function (buf)
-    {
-        if (buf && buf.length > 20)                 // 8-байтные keepalive не считаю
-        {
-            const t = Number (process.hrtime.bigint ()) / 1e6;
-            if (u.last) { const g = t - u.last; if (g > u.winMaxGap) u.winMaxGap = g; }
-            u.last = t;
-            u.winN++;
-            u.winBytes += buf.length;
-        }
-        try { return orig (buf); }
-        catch (e) { u.winErrs++; throw e; }
-    };
-}
-function audioDiagNote (m)
-{
-    try
-    {
-        const now = Number (process.hrtime.bigint ()) / 1e6;
-        const dg = m.audioDiag || (m.audioDiag = { winAt: now, winN: 0, winMaxGap: 0, last: 0, durLast: -1 });
-        if (dg.last) { const g = now - dg.last; if (g > dg.winMaxGap) dg.winMaxGap = g; }
-        dg.last = now;
-        dg.winN++;
-        const winMs = now - dg.winAt;
-        if (winMs < 5000) return;
-        audioDiagUdpWrap (m, now);
-        let st = null, udp = null, ping = null, status = '?', dur = -1;
-        try { st = m.connection && m.connection.state && m.connection.state.networking && m.connection.state.networking.state; } catch (e) { }
-        try { udp = st && st.udp; } catch (e) { }
-        try { ping = m.connection && m.connection.ping; } catch (e) { ping = null; }
-        try { status = (m.player && m.player.state && m.player.state.status) || '?'; } catch (e) { }
-        try
-        {
-            const res = m.player && m.player.state && m.player.state.resource;
-            dur = Number (res && res.playbackDuration) || 0;
-        }
-        catch (e) { dur = -1; }
-        const durDelta = (dg.durLast >= 0 && dur >= 0) ? Math.round (dur - dg.durLast) : -1;
-        dg.durLast = dur;
-        let u = null;
-        try { u = udp && udp.__audioDiag; } catch (e) { }
-        let rem = '';
-        try
-        {
-            const r = udp && udp.remote;
-            if (r && r.ip) rem = r.ip + ':' + r.port;
-        }
-        catch (e) { }
-        const lag = audioLagMonitor ();
-        let lagMax = -1;
-        if (lag)
-        {
-            lagMax = Math.round (Number (lag.max) / 1e6 * 10) / 10;
-            lag.reset ();
-        }
-        console.log ('[' + (d()) + '] [audio-diag] кадры ' + dg.winN + '/' + Math.round (winMs) +
-            ' мс (макс. пауза ' + dg.winMaxGap.toFixed (1) + ' мс); плеер ' + status +
-            ', звук +' + durDelta + ' мс' +
-            (u ? '; UDP ' + u.winN + ' (макс. ' + u.winMaxGap.toFixed (1) + ' мс, ' +
-                Math.round (u.winBytes / 1024) + ' КБ, ошибок ' + u.winErrs + ')' : '; UDP нет данных') +
-            '; ping udp ' + (ping && typeof ping.udp === 'number' ? Math.round (ping.udp) + ' мс' : '?') +
-            ' / ws ' + (ping && typeof ping.ws === 'number' ? Math.round (ping.ws) + ' мс' : '?') +
-            '; event loop макс. ' + (lagMax >= 0 ? lagMax + ' мс' : '?') +
-            (rem ? '; сервер ' + rem : ''));
-        dg.winAt = now;
-        dg.winN = 0;
-        dg.winMaxGap = 0;
-        if (u) { u.winAt = now; u.winN = 0; u.winBytes = 0; u.winMaxGap = 0; u.winErrs = 0; }
-    }
-    catch (e) { }
-}
-
 // Сторож на самом пути отправки: считаю кадры, которые ушли ОТКРЫТЫМИ в канал с шифрованием, и говорю
 // об этом сразу -- с этого кадра слушатели слышат тишину, а плеер и сеть при этом в полном порядке.
 function daveGuardWire (m)
@@ -19136,7 +19030,6 @@ function daveGuardWire (m)
             let proto = 0;
             try { proto = Number (dave.protocolVersion) || 0; } catch (e) { proto = 0; }
             if (!proto || daveSilenceFrame (packet)) return out;      // шифрование не нужно (или это тишина)
-            audioDiagNote (m);
             // v2.317: новый davey при отсутствии ключа возвращает null -- библиотека такой кадр
             // выбрасывает. Открытым текстом его не считаю, но помню, что кадры теряются: если
             // это длится долго, daveSendTrouble поднимет тревогу (слушатели слышат тишину).
