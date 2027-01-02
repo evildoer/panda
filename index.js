@@ -12050,6 +12050,34 @@ async function runSelfTest ()
                         vsLines.some (l => /застревал/.test (l)), vsLines);
                 }
                 {
+                    // v2.315: сторож encrypt встаёт сразу по Ready подключения и подхватывает новый
+                    // объект dave после пересборки (смена канала/региона: новый networking.state.dave)
+                    const EventEmitter = require ('events');
+                    const connG = new EventEmitter ();
+                    connG.joinConfig = { channelId: 'selftest_voice' };
+                    connG.state = { status: 'connecting', networking: { state: {} } };
+                    const gm = { connection: connG, daveFrames: 0, daveSentPlain: 0, daveFrameSaid: 1 };
+                    const mkDaveG = tag => ({ protocolVersion: 1, session: { ready: true },
+                        encrypt: p => Buffer.concat ([Buffer.from ([tag]), p]) });
+                    const d1 = mkDaveG (1);
+                    connG.state.networking.state.dave = d1;
+                    const firstG = daveGuardAttach (gm);
+                    connG.emit ('stateChange', { status: 'connecting' }, { status: VoiceConnectionStatus.Ready });
+                    d1.encrypt (Buffer.from ([9]));
+                    selfCheck ('шифрование голоса: по Ready подключения encrypt обёрнут сразу',
+                        firstG === true && connG.listenerCount ('stateChange') === 1 && gm.daveFrames === 1, gm.daveFrames);
+                    const d2 = mkDaveG (2);
+                    const rawEnc2 = d2.encrypt;
+                    connG.state = { status: 'connecting', networking: { state: { dave: d2 } } };
+                    connG.emit ('stateChange', { status: 'connecting' }, { status: VoiceConnectionStatus.Ready });
+                    d2.encrypt (Buffer.from ([9]));
+                    selfCheck ('шифрование голоса: новый dave после пересборки обёрнут на следующем Ready',
+                        gm.daveFrames === 2 && d2.encrypt !== rawEnc2 && connG.listenerCount ('stateChange') === 1, gm.daveFrames);
+                    daveGuardAttach (gm);
+                    selfCheck ('шифрование голоса: повторная установка не добавляет второй обработчик',
+                        connG.listenerCount ('stateChange') === 1, connG.listenerCount ('stateChange'));
+                }
+                {
                     // v2.265: config.json при запуске приводится к виду эталона (порядок, блоки, подсказки),
                     // значения берутся из config.json и не меняются, лишние ключи остаются.
                     const exTinyRaw = '{\n  "_ЧТО ЭТО": "эталон",\n\n  "ID_comment": "эталон ID",\n  "ID": "1",\n  "TOKEN_comment": "эталон TOKEN",\n  "TOKEN": "2",\n\n  "DEBUG_comment": "эталон DEBUG",\n  "DEBUG": false,\n\n  "MUSIC_comment": "музыка",\n  "MUSIC": {\n    "proxy_comment": "эталон proxy",\n    "proxy": "",\n    "doh_comment": "эталон doh",\n    "doh": true,\n\n    "normalize_comment": "эталон normalize",\n    "normalize": true\n  }\n}\n';
@@ -18805,6 +18833,26 @@ function daveGuardWire (m)
     };
 }
 
+// v2.315: сторож encrypt ставится сразу, как подключение стало Ready (и когда подключение/сеть
+// пересобрались -- смена канала, региона, переподключение: новый networking с новым объектом dave),
+// а не ждём пятисекундного тика. Сам daveGuardWire идемпотентна: старый объект dave уже помечен,
+// новый -- оборачивается. Обработчик на подключении один (метка на самом подключении).
+function daveGuardAttach (m)
+{
+    const c = m && m.connection;
+    if (!c || typeof c.on !== 'function') return false;
+    if (!c.__daveGuardAttached)
+    {
+        c.__daveGuardAttached = true;
+        c.on ('stateChange', (oldState, newState) =>
+        {
+            if (newState && newState.status === VoiceConnectionStatus.Ready) daveGuardWire (m);
+        });
+    }
+    daveGuardWire (m);
+    return true;
+}
+
 // Проверка «прямо сейчас, перед отправкой»: что уйдёт слушателям и смогут ли они это взять.
 // Формат как у daveTroubleAt: wait -- сколько причина должна продержаться, прежде чем лечить.
 function daveSendTrouble (m, now)
@@ -18944,7 +18992,7 @@ function daveWatchRun (now)
         }
         const st = m.connection.state;
         if (!st || st.status !== VoiceConnectionStatus.Ready) { m.daveBad = null; continue; }
-        daveGuardWire (m);                                    // сторож на пути отправки (идемпотентно)
+        daveGuardAttach (m);                                  // сторож на пути отправки (идемпотентно; основной путь -- stateChange)
         const seen = { wantAt: m.daveWant, wantWhy: m.daveWantWhy, keyAt: m.daveKeyAt };
         const trouble = daveTroubleAt (daveSessionOf (m), seen, now, DAVE_KEY_WAIT_MS) ||
             daveSendTrouble (m, now);
@@ -23993,7 +24041,7 @@ function joinVoiceNow (guildId, voiceChannel, guild, reason = '')
         m.daveMissingAt = 0;
         m.daveFrameSaid = 0;
         daveWireDebug (m);                    // слушаю строки библиотеки о шифровании (только [DAVE])
-        daveGuardWire (m);                    // и смотрю на каждый уходящий кадр: зашифрован ли он
+        daveGuardAttach (m);                  // и смотрю на каждый уходящий кадр: зашифрован ли он (сразу на Ready)
 
         m.connection.on (VoiceConnectionStatus.Disconnected, async (oldState, newState) =>
         {
