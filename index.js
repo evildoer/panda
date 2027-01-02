@@ -5822,7 +5822,7 @@ async function commonChannelClear (server, newState)
 
 const $voiceStateChains = new Map ();
 const VOICE_STATE_JOB_TIMEOUT_MS = 25000;
-function voiceStateEnqueue (key, fn)
+function voiceStateEnqueue (key, fn, timeoutMs = VOICE_STATE_JOB_TIMEOUT_MS)
 {
     const prev = $voiceStateChains.get (key) || Promise.resolve ();
     // Событие голоса может застрять на сетевом вызове к Discord (сеть, обход DPI, шлюз).
@@ -5834,8 +5834,8 @@ function voiceStateEnqueue (key, fn)
         const guard = new Promise ((_r, rej) =>
         {
             timer = setTimeout (() => rej (new Error ('событие голоса не уложилось в ' +
-                Math.round (VOICE_STATE_JOB_TIMEOUT_MS / 1000) + ' с -- пропускаю, чтобы очередь не встала')),
-                VOICE_STATE_JOB_TIMEOUT_MS);
+                Math.max (1, Math.round (timeoutMs / 1000)) + ' с -- пропускаю, чтобы очередь не встала')),
+                timeoutMs);
             if (timer.unref) timer.unref ();
         });
         return Promise.race ([work, guard]).finally (() => clearTimeout (timer));
@@ -11404,6 +11404,39 @@ async function runSelfTest ()
                         const q2 = voiceStateEnqueue (_qk, async () => { ord.push (2); });
                         await Promise.all ([q1, q2]);
                         selfCheck ('голос: события одного участника обрабатываются по очереди', ord.join (',') === '1,2', ord);
+                    }
+                    {
+                        // v2.310: зависшее событие снимается по таймауту, очередь идёт дальше
+                        let secondRan = false;
+                        const _tk = '__voiceto_' + Date.now ();
+                        const p1 = voiceStateEnqueue (_tk, () => new Promise (() => {}), 30).catch (() => 'timed_out');
+                        const p2 = voiceStateEnqueue (_tk, async () => { secondRan = true; return 'ok'; }, 30);
+                        const [r1, r2] = await Promise.all ([p1, p2]);
+                        selfCheck ('голос: зависшее событие снимается по таймауту и не блокирует следующее',
+                            r1 === 'timed_out' && secondRan === true && r2 === 'ok', [r1, secondRan, r2]);
+                    }
+                    {
+                        // v2.310: параллельная запись двух полей в один ключ не затирает первое (база в памяти)
+                        const DSRV = '__selftest_db__';
+                        const store = new Map ();
+                        $db[DSRV] = {
+                            testNs: {
+                                get: async id => { await new Promise (r => setTimeout (r, 15)); return store.get (id); },
+                                set: async (id, v) => { store.set (id, JSON.parse (JSON.stringify (v))); },
+                                delete: async id => { store.delete (id); },
+                            },
+                        };
+                        try
+                        {
+                            await Promise.all ([
+                                db (DSRV, 'testNs', 'rec1', 'valA', 'fieldA'),
+                                db (DSRV, 'testNs', 'rec1', 'valB', 'fieldB'),
+                            ]);
+                            const res = store.get ('rec1');
+                            selfCheck ('база: параллельная запись двух полей в один ключ не затирает первое',
+                                !!res && res.fieldA === 'valA' && res.fieldB === 'valB', res);
+                        }
+                        finally { delete $db[DSRV]; }
                     }
                     {
                         // v2.299: весь обработчик voiceStateUpdate на синтетике: вход и выключение
