@@ -3117,7 +3117,7 @@ const $dbWriteChain = new Map ();
 function dbQueued (key, fn)
 {
     const prev = $dbWriteChain.get (key) || Promise.resolve ();
-    const job = prev.then (fn, fn);
+    const job = prev.then (fn);
     const tail = job.catch (() => {});
     $dbWriteChain.set (key, tail);
     tail.then (() => { if ($dbWriteChain.get (key) === tail) $dbWriteChain.delete (key); });
@@ -25053,13 +25053,13 @@ client.on ('interactionCreate', async (interaction) =>
             if (!srcId || srcId === '0') return queueMsgRedraw (guildId, 0).catch (() => {});
             if (!interaction.channel ||
                 typeof interaction.channel.messages.fetch !== 'function') return;
-            const wBefore = queueWatchOf (m, srcId);
-            if (wBefore && wBefore.move) return;   // у человека открыто меню выбора трека -- не сбрасываю
+            // у человека открыто меню выбора трека -- не сбрасываю его (и до, и после запроса сообщения)
+            const moveOpen = () => { const w = queueWatchOf (m, srcId); return !!(w && w.move); };
+            if (moveOpen ()) return;
             const src = await interaction.channel.messages.fetch (srcId).catch (() => null);
             if (src && src.editable)
             {
-                const wNow = queueWatchOf (m, srcId);
-                if (wNow && wNow.move) return;
+                if (moveOpen ()) return;
                 const openerId = (src.interaction && src.interaction.user) ? src.interaction.user.id : ctx.actorId;
                 const opener = (interaction.guild && interaction.guild.members)
                     ? interaction.guild.members.cache.get (openerId) : null;
