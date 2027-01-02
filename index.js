@@ -2110,7 +2110,7 @@ function crashIsNetwork (e)
     const code = String ((e && e.code) || '');
     if (/^(ECONNRESET|EPIPE|ETIMEDOUT|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND)$/.test (code)) return true;
     const msg = String ((e && e.message) || e);
-    if (/^Unexpected server response: \d{3}\b/i.test (msg)) return true;
+    if (/^Unexpected server response: 5\d\d\b/i.test (msg)) return true;
     if (/Opening handshake has timed out|Invalid Upgrade header|socket hang up|closed before the connection was established/i.test (msg)) return true;
     if (/\b(ECONNRESET|EPIPE|ETIMEDOUT|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND)\b/.test (msg)) return true;
     return false;
@@ -2389,8 +2389,8 @@ function dbCopyAndVerify (_src, _dst, _expectRows)
         {
             const DatabaseSync = require ('node:sqlite').DatabaseSync;
             const _d = new DatabaseSync (_tmp);
-            _d.exec ('PRAGMA journal_mode=DELETE');
-            _d.close ();
+            try { _d.exec ('PRAGMA journal_mode=DELETE'); }
+            finally { _d.close (); }
         }
         catch (e) { }
         for (const _suf of ['-wal', '-shm'])
@@ -2404,6 +2404,10 @@ function dbCopyAndVerify (_src, _dst, _expectRows)
     catch (e)
     {
         try { _f.rmSync (_tmp, { force: true }); } catch (e2) { }
+        for (const _suf of ['-wal', '-shm'])
+        {
+            try { _f.rmSync (_tmp + _suf, { force: true }); } catch (e2) { }
+        }
         return { ok: false, why: String ((e && e.message) || e) };
     }
 }
@@ -3710,7 +3714,7 @@ function dmParse (content, mentions, cmd = 'dm')
 function isCmd (content, name)
 {
     const full = PREFIX + name;
-    return content === full || content.startsWith (full + ' ');
+    return content === full || (content.startsWith (full) && /\s/.test (content.charAt (full.length)));
 }
 
 client.on ('messageCreate', async message =>
@@ -11865,6 +11869,21 @@ async function runSelfTest ()
                         musicIdle ({ current: null, seekTrack: null, tracks: [{}] }) === false);
                     selfCheck ('музыка не молчит: место в треке сохранено',
                         musicIdle ({ current: null, seekTrack: {}, tracks: [] }) === false);
+                    selfCheck ('команды: перевод строки после имени тоже считается',
+                        isCmd (PREFIX + 'help\nчто-то', 'help') === true);
+                    selfCheck ('команды: похожее имя не считается командой',
+                        isCmd (PREFIX + 'helper', 'help') === false);
+                    selfCheck ('сеть: ответ 401 при рукопожатии -- не сбой связи, 503 -- сбой',
+                        crashIsNetwork ({ message: 'Unexpected server response: 401' }) === false &&
+                        crashIsNetwork ({ message: 'Unexpected server response: 503' }) === true);
+                    let stopped = 0;
+                    const cutM = { playRun: 1, skipRequested: true, current: { title: 'x' }, tracks: [], connection: null,
+                        playedMs: 5, playingSince: 1,
+                        player: { state: { status: AudioPlayerStatus.Idle }, stop: () => { stopped++; } } };
+                    const cutIdle = musicCutNow ('__selftest__', cutM);
+                    selfCheck ('музыка: прерывание во время подготовки снимает старый запуск',
+                        cutIdle === true && stopped === 1 && cutM.playRun === 2 && cutM.current === null &&
+                        cutM.skipRequested === false, cutM);
                 }
                 {
                     const vsLog = {};
@@ -15682,7 +15701,7 @@ function cacheQueueRank ()
     for (const k of cacheFillBusy) rank.set (k, { level: 3, order: 0 });
     return rank;
 }
-function pruneCache (keepPaths = [], reserveBytes = 0)
+function pruneCache (keepPaths = [], reserveBytes = 0, retries = 3)
 {
     if (!MUSIC_CACHE_MAX_MB) return 0;
     const limit = MUSIC_CACHE_MAX_MB * 1048576;
@@ -15710,7 +15729,7 @@ function pruneCache (keepPaths = [], reserveBytes = 0)
     }
     items.sort ((a, b) => (a.level - b.level) ||
         (a.level === 2 ? (b.order - a.order) : 0) || (a.at - b.at));
-    let freed = 0;
+    let freed = 0, busy = 0;
     for (const it of items)
     {
         if (total - freed <= target) break;
@@ -15724,8 +15743,12 @@ function pruneCache (keepPaths = [], reserveBytes = 0)
                 : 'кэш переполнен -- убрал файл (' + fmtMb (it.size) + '): ') + it.why +
                 (it.level === 2 ? ' -- догружу, когда подойдёт ближе' : ''));
         }
-        catch {}
+        catch { busy++; }
     }
+    // v2.307: файл мог ещё читаться (ffmpeg или антивирус) -- на Windows удаление тогда не проходит;
+    // повторяю попытку немного позже, как в cacheDropUnused.
+    if (busy && retries > 0)
+        setTimeout (() => { try { pruneCache (keepPaths, reserveBytes, retries - 1); } catch {} }, 700).unref ();
     if (reserve > 0 && freed)
         console.log ('[' + (d()) + '] [music] кэш: освободил заранее ' + fmtMb (freed) +
             ' под новую закачку (лимит ' + MUSIC_CACHE_MAX_MB + ' МБ)' +
@@ -16709,6 +16732,22 @@ function earlyEndResumeFrom (at, startedFromSeek, fromPart, startedAtSec)
     return (startedFromSeek && sec < (Number (startedAtSec) || 0) + 15) ? 0 : sec;
 }
 
+// v2.307: прерываю звук и текущий запуск playNext (у него теперь метка запуска m.playRun). Раньше,
+// если трек ещё готовился (закачка или открытие потока), плеер стоял в Idle, события Idle не было,
+// и прерванный запуск после ожидания всё равно включал старый трек -- теперь старый запуск видит,
+// что метка сменилась, и выходит, а следующий трек запускается здесь же.
+function musicCutNow (guildId, m)
+{
+    m.playRun = (m.playRun || 0) + 1;
+    const st = (m.player && m.player.state) ? m.player.state.status : null;
+    try { m.player.stop (true); } catch {}
+    if (st !== AudioPlayerStatus.Idle) return false;
+    m.skipRequested = false;
+    if (m.current) { m.current = null; m.playedMs = 0; m.playingSince = null; }
+    if (m.tracks.length && m.connection && !m.leaving) playNext (guildId);
+    return true;
+}
+
 function musicNetStall (guildId, track, at, e)
 {
     const m = $music[guildId];
@@ -16738,6 +16777,7 @@ function musicNetStall (guildId, track, at, e)
     w.nextAt = Date.now () + Math.min (NET_WAIT_MAX_MS,
         NET_WAIT_MS * Math.pow (2, Math.min (3, Math.max (0, w.tries - 1))));
     const chId = m.connection ? m.connection.joinConfig.channelId : m.savedChannelId;
+    const heard = !!(chId && humansInChannel (guildId, chId) > 0);
     if (w.tries === 1)
         console.error ('[' + (d()) + '] [music] сеть/прокси не отвечает (' + why + ') -- ' +
             (track ? 'держу «' + (track.title || 'трек') + '»' + (pos ? ' на ' + fmtDur (pos) : '') + ' и ' : '') +
@@ -16876,6 +16916,8 @@ async function playNext (guildId)
 {
     const m = musicOf (guildId);
     if (m.leaving) return;
+    const run = (m.playRun = (m.playRun || 0) + 1);
+    const stale = () => m.playRun !== run || !!m.leaving;
     streamWatchStop (m);
     killStream (m.streamHandle);
     m.streamHandle = null;
@@ -16915,9 +16957,10 @@ async function playNext (guildId)
                   : (fromDisk ? ' (с диска: своя копия)' : (fromPreload ? ' (из предзагрузки, без паузы)' : ''))));
     scheduleVoiceStatus (guildId, true);
     schedulePresence (true);
+    let handle = null;
     try
     {
-        let resource = null, viaProxy = false, handle = null;
+        let resource = null, viaProxy = false;
         let startedAt = 0;
         let fromPart = false, partFile = null;
         let playedFromDisk = false;
@@ -16927,6 +16970,11 @@ async function playNext (guildId)
         {
             m.preload = null;
             const r = await p.promise;
+            if (stale ())
+            {
+                if (r) killStream ({ resource: r.resource, source: p.source, proc: p.proc, ff: p.ff, tee: p.tee });
+                return;
+            }
             if (r)
             {
                 resource = r.resource; viaProxy = r.viaProxy;
@@ -16979,14 +17027,17 @@ async function playNext (guildId)
                             '): ' + ytDlpErr (e, 150) + ' -- беру потоком');
                 }
             }
+            if (stale ()) return;
             const _noSec = (m.seekNoSections || []).includes (track.url);
             const _trySections = seekSec >= 1 && seekSec > SEEK_FFSEEK_MAX && !_noSec;
             let opened = await createTrackStream (track, seekSec, _trySections ? 'sections' : (seekSec >= 1 ? 'ffseek' : 'none'), _loose);
+            if (stale ()) { killStream (opened); return; }
             if (_trySections && !opened.fromCache)
             {
                 const _waitMs = seekSectionWait (opened);
                 const _ok = opened.seeked && !(await failedFast (opened.proc)) &&
                     await streamFirstData (opened.source, opened.proc, _waitMs);
+                if (stale ()) { killStream (opened); return; }
                 if (!_ok)
                 {
                     m.seekNoSections = [...(m.seekNoSections || []), track.url].slice (-20);
@@ -16998,6 +17049,7 @@ async function playNext (guildId)
                         ' ничего не отдала за ' + Math.round (_waitMs / 1000) + ' с' +
                         sectionProxyWhy (opened.sectionProxy) + ' -- беру тот же трек через ffmpeg');
                     opened = await createTrackStream (track, seekSec, 'ffseek', _loose);
+                    if (stale ()) { killStream (opened); return; }
                 }
             }
             if (seekSec >= 1 && (!opened.seeked || await failedFast (opened.proc)))
@@ -17019,6 +17071,7 @@ async function playNext (guildId)
                     opened = await createTrackStream (track, 0, 'none');
                 }
                 seekSec = back;
+                if (stale ()) { killStream (opened); return; }
             }
             m.seekReturnSec = 0;
             resource = opened.resource;
@@ -17030,6 +17083,7 @@ async function playNext (guildId)
             fromPart = !!opened.fromPart;
             partFile = opened.partFile || null;
         }
+        if (stale ()) { killStream (handle); return; }
         if (m.seekTrack && m.seekTrack !== track && m.seekSec) m.seekTrack.seek = m.seekSec;
         m.seekTrack = null;
         m.seekSec = 0;
@@ -17077,6 +17131,7 @@ async function playNext (guildId)
     }
     catch (e)
     {
+        if (stale ()) { killStream (handle); return; }
         const _at = (m.seekTrack === track) ? (m.seekSec || 0) : (track.seek || 0);
         if (isRouteError (e) && musicNetStall (guildId, track, _at, e))
             return;
@@ -20868,7 +20923,7 @@ function queueSkip (guildId, who, opts = {})
         return { ok: false, text: ownOnlyText ('Пропустить', m.current) };
     const skipped = m.current.title || 'трек';
     m.skipRequested = true;
-    m.player.stop (true);
+    musicCutNow (guildId, m);
     musicEvent (guildId, whoText (who) + 'пропустил: ' + skipped,
         '⏭ **' + (who || 'кто-то') + '** пропустил: **' + skipped + '**');
     return { ok: true, text: '⏭ Пропущено: **' + skipped + '**' +
@@ -20893,7 +20948,7 @@ function queueWipe (guildId)
     m.playingSince = null;
     longDownloadPrune (m);
     dropPreload (m);
-    m.player.stop (true);
+    musicCutNow (guildId, m);
     clearMusicState (guildId);
     routeUseClear (guildId);
     cacheDropUnused ();
@@ -20914,7 +20969,7 @@ function queuePurge (guildId, keep)
         m.current = null;
         m.playedMs = 0;
         m.playingSince = null;
-        m.player.stop (true);
+        musicCutNow (guildId, m);
     }
     if (!m.tracks.length && !m.current && !m.seekTrack)
     {
@@ -21104,7 +21159,7 @@ function jumpMusic (guildId, n, cut, opts = {})
             (cutTxt ? ' (убрано насовсем: ' + cutTxt + ')' : ''),
             '✂ **' + ((opts && opts.who) || 'кто-то') + '** обрезал очередь до №' + n + ': **' + (targetCut.title || 'трек') + '**' +
             (cutTxt ? ' (убрано насовсем: ' + cutTxt + ')' : ''));
-        if (wasCut) { m.skipRequested = true; m.player.stop (true); }
+        if (wasCut) { m.skipRequested = true; musicCutNow (guildId, m); }
         else playNext (guildId);
         return {
             ok: true,
@@ -21610,7 +21665,7 @@ function queuePromote (guildId, n, who, opts = {})
         '▶ **' + (who || 'кто-то') + '** поставил играющим №' + n + ': **' + (target.title || 'трек') + '**' +
         (run.length ? ' (пачка автора целиком: ' + (run.length + 1) + ' шт.)' : '') +
         (was ? ' (прерванный **' + (was.title || 'трек') + '** -- в очередь, №' + wasPos + ', с ' + fmtDur (wasAt) + ')' : ''));
-    if (was) { m.skipRequested = true; if (m.player) m.player.stop (true); }
+    if (was) { m.skipRequested = true; musicCutNow (guildId, m); }
     else playNext (guildId);
     return {
         ok: true,
@@ -21655,7 +21710,7 @@ function queueDemote (guildId, to, who, opts = {})
         '⏏ **' + (who || 'кто-то') + '** снял с эфира **' + (was.title || 'трек') + '** -- в очередь №' + (idx + 1) +
         ' с ' + fmtDur (wasAt) + ', теперь играет **' + (newCur.title || 'трек') + '**');
     m.skipRequested = true;
-    if (m.player) m.player.stop (true);
+    musicCutNow (guildId, m);
     return {
         ok: true,
         to: idx + 1,
@@ -21781,7 +21836,7 @@ function queueMovePack (guildId, moveId, dest, who, opts = {})
     if (was)
     {
         m.skipRequested = true;
-        if (m.player) m.player.stop (true);
+        musicCutNow (guildId, m);
     }
     const headTxt = mine.slice (0, 3).map (t => '**' + (t.title || 'трек') + '**').join (', ') +
         (mine.length > 3 ? ' и ещё ' + (mine.length - 3) : '');
@@ -21881,7 +21936,7 @@ function seekMusic (guildId, sec, who, opts = {})
         m.seekSec = 0;
         dropPreload (m);
         saveMusicState (guildId);
-        try { m.player.stop (true); } catch {}
+        musicCutNow (guildId, m);
         console.log ('[' + (d()) + '] [music] ' + whoText (who) + 'переходит к прямому эфиру: ' + (t.title || 'трек'));
         return { ok: true, text: '🔴 Это прямой эфир -- позиции у него нет. Перехожу к тому, что идёт сейчас: ' + title };
     }
@@ -21899,7 +21954,7 @@ function seekMusic (guildId, sec, who, opts = {})
     m.seekSec = to;
     dropPreload (m);
     saveMusicState (guildId);
-    try { m.player.stop (true); } catch {}
+    musicCutNow (guildId, m);
     musicEvent (guildId, whoText (who) + 'перемотал трек на ' + fmtDur (to) + ': ' + (t.title || 'трек'),
         '⏩ **' + (who || 'кто-то') + '** перемотал на ' + fmtDur (to) + ': **' + (t.title || 'трек') + '**');
     return {
@@ -23938,7 +23993,7 @@ function leaveMusicVoice (guildId, actorId, who)
     m.playingSince = null;
     dropPreload (m);
     saveMusicState (guildId);
-    try { m.player.stop (true); } catch (e) {  }
+    musicCutNow (guildId, m);
     scheduleVoiceStatus (guildId, true);
     schedulePresence (true);
     const next = m.tracks[0];
@@ -23966,6 +24021,7 @@ function destroyMusic (guildId, opts = {})
     const ch = chId ? client.channels.cache.get (chId) : null;
     const at = Math.round (playedMsOf (m) / 1000);
     m.leaving = true;
+    m.playRun = (m.playRun || 0) + 1;
     m.playedMs = at * 1000;
     m.playingSince = null;
     dropPreload (m);
