@@ -159,20 +159,43 @@ function processAlive (pid)
 }
 function claimSupervisorLock ()
 {
-    const other = readLockPid (supLockFile ());
-    if (other && processAlive (other))
-        return 'у бота уже есть нянька (pid ' + other + ', замок ' + supLockFile () + ') -- второй не нужен';
-    try
+    const file = supLockFile ();
+    // Флаг 'wx' создаёт файл атомарно: два одновременных запуска не перезапишут pid друг друга.
+    // Если файл уже есть: живой чужой pid -- второй не нужен; мёртвый (или свой) -- снимаю и пробую снова.
+    for (let i = 0; i < 3; i++)
     {
-        fsMod.mkdirSync (LOG_DIR, {recursive: true});
-        fsMod.writeFileSync (supLockFile (), String (process.pid));
-        process.on ('exit', () =>
+        const other = readLockPid (file);
+        if (other && other !== process.pid && processAlive (other))
+            return 'у бота уже есть нянька (pid ' + other + ', замок ' + file + ') -- второй не нужен';
+        try
         {
-            try { if (readLockPid (supLockFile ()) === process.pid) fsMod.unlinkSync (supLockFile ()); } catch (e) {}
-        });
+            fsMod.mkdirSync (LOG_DIR, {recursive: true});
+            fsMod.writeFileSync (file, String (process.pid), {flag: 'wx'});
+            process.once ('exit', () =>
+            {
+                try { if (readLockPid (file) === process.pid) fsMod.unlinkSync (file); } catch (e) {}
+            });
+            return '';
+        }
+        catch (e)
+        {
+            if (!e || e.code !== 'EEXIST')
+            {
+                log ('не смог записать замок няньки ' + file + ': ' + ((e && e.message) || e));
+                return '';
+            }
+            const now = readLockPid (file);
+            if (now && now !== process.pid && processAlive (now))
+                return 'у бота уже есть нянька (pid ' + now + ', замок ' + file + ') -- второй не нужен';
+            try { fsMod.unlinkSync (file); }
+            catch (e2)
+            {
+                log ('не смог снять старый замок няньки ' + file + ': ' + ((e2 && e2.message) || e2));
+                return 'у бота уже есть нянька (замок ' + file + ' занят) -- второй не нужен';
+            }
+        }
     }
-    catch (e) { log ('не смог записать замок няньки ' + supLockFile () + ': ' + ((e && e.message) || e)); }
-    return '';
+    return 'замок няньки ' + file + ' занят -- второй не нужен';
 }
 // Записка бота о выходе: «pid код когда» -- её пишет сам бот в обработчике exit (любой выход, и штатный,
 // и аварийный; при жёстком снятии обработчик не выполняется, значит записки не будет). По ней приёмыш-нянька

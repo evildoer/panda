@@ -179,6 +179,8 @@ function Test-Youtube
 function Test-DiscordGateway
 {
     # именно шлюз: рукопожатие WebSocket, как у самого бота
+    $ws = $null
+    $cts = $null
     try
     {
         $ws = New-Object System.Net.WebSockets.ClientWebSocket
@@ -186,11 +188,15 @@ function Test-DiscordGateway
         $cts.CancelAfter(8000)
         $task = $ws.ConnectAsync([Uri]'wss://gateway.discord.gg/?v=10&encoding=json', $cts.Token)
         $task.Wait(9000) | Out-Null
-        $ok = ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open)
-        try { $ws.Dispose() } catch { }
-        return $ok
+        return ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open)
     }
     catch { return $false }
+    finally
+    {
+        # закрываю сокет и освобождаю таймер опроса при любом исходе (в хранителе это каждые 5 минут)
+        if ($ws) { try { $ws.Abort() } catch { }; try { $ws.Dispose() } catch { } }
+        if ($cts) { try { $cts.Dispose() } catch { } }
+    }
 }
 
 function Find-Node($proj)
@@ -396,12 +402,22 @@ function ServiceState($name)
 # ---------- сторож: вернуть как было, даже если прогон прервут ----------
 # Служба возвращается ТОЛЬКО если рабочего обхода не оставлено: живой хранитель сам разберётся,
 # а запущенный winws2.exe (или старый winws.exe) -- это намеренно оставленный обход (иначе служба и движок дрались бы за одно).
+function Clear-WatchdogFile
+{
+    # сторож больше не нужен: стираю его файл, чтобы даже уже запущенный экземпляр не поднял службу
+    $w = Join-Path $Work 'zapret-watchdog.ps1'
+    try { if (Test-Path -LiteralPath $w) { Remove-Item -LiteralPath $w -Force -ErrorAction SilentlyContinue } } catch { }
+}
 function Arm-Watchdog($wasRunning, $seconds)
 {
     $w = Join-Path $Work 'zapret-watchdog.ps1'
     $body = @'
 param([int]$Delay, [string]$Service, [bool]$WasRunning, [string]$WorkDir)
 Start-Sleep -Seconds $Delay
+$me = '__RUNID__'
+# файл сторожа стёрт или заменён новым прогоном -- службу не трогаю
+if (-not (Test-Path -LiteralPath $PSCommandPath)) { exit 0 }
+try { if (-not ((Get-Content -Path $PSCommandPath -Raw -ErrorAction Stop) -like ('*' + $me + '*'))) { exit 0 } } catch { exit 0 }
 if (-not $WasRunning) { exit 0 }
 if ($WorkDir)
 {
@@ -418,6 +434,7 @@ if (-not $s -or $s.Status -eq 'Running') { exit 0 }
 if (Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue) { exit 0 }
 try { Start-Service -Name $Service } catch { }
 '@
+    $body = $body.Replace('__RUNID__', [Guid]::NewGuid().ToString('N'))
     Set-Content -Path $w -Value $body -Encoding ASCII
     $p = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $w, '-Delay', $seconds, '-Service', 'zapret', '-WasRunning', ([bool]$wasRunning).ToString(), '-WorkDir', ('"' + $Work + '"') -PassThru
     W ('сторож поставлен: через ' + $seconds + ' с вернёт службу zapret, если рабочий обход не оставлен (ни хранителя, ни движка winws2.exe/winws.exe)')
@@ -743,12 +760,14 @@ if ($AutostartOff)
 }
 if ($Restore)
 {
+    Clear-WatchdogFile
     Stop-Bypass
     Restore-Service $true
     exit 0
 }
 if ($Stop)
 {
+    Clear-WatchdogFile
     Stop-Bypass
     W 'обход остановлен'
     exit 0
