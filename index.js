@@ -10251,6 +10251,10 @@ async function ipMemSave ()
 // пишутся только те куски, где что-то поменялось (обычно 20–60 КБ). Номер куска -- от самого имени/адреса,
 // поэтому переезд при загрузке идемпотентен, а два экземпляра бота не разъедутся по разным кускам.
 const NET_SHARDS = 32;
+// v2.323: запись кусков идёт через setImmediate -- иначе цепочка микрозадач и синхронные
+// записи SQLite удерживают event loop десятки миллисекунд (в логе это давало паузу звука
+// 40-60 мс раз в минуту при сохранении книги адресов).
+const netShardYield = () => new Promise (r => setImmediate (r));
 function netShardOf (key)
 {
     const s = String (key);
@@ -10343,7 +10347,7 @@ const ipNamesSaver = bookSaver
         const allNow = ipAllDirty, seq = ipAllDirtySeq;
         const parts = netShardsSplit (ipNames);
         const list = allNow ? parts.map ((_, i) => i) : [...ipDirtyShards];
-        for (const i of list) await db (NET_DB, 'netState', 'ip:' + i, parts[i]);
+        for (const i of list) { await db (NET_DB, 'netState', 'ip:' + i, parts[i]); await netShardYield (); }
         if (allNow) { if (ipAllDirtySeq === seq) ipAllDirty = false; }
         else for (const i of list) ipDirtyShards.delete (i);
     },
@@ -10520,7 +10524,7 @@ const dnsBookSaver = bookSaver
         const allNow = dnsAllDirty, seq = dnsAllDirtySeq;
         const parts = netShardsSplit (dnsBook);
         const list = allNow ? parts.map ((_, i) => i) : [...dnsDirtyShards];
-        for (const i of list) await db (NET_DB, 'dnsbook', 'map:' + i, parts[i]);
+        for (const i of list) { await db (NET_DB, 'dnsbook', 'map:' + i, parts[i]); await netShardYield (); }
         if (allNow) { if (dnsAllDirtySeq === seq) dnsAllDirty = false; }
         else for (const i of list) dnsDirtyShards.delete (i);
         await db (NET_DB, 'dnsbook', 'stats', dnsStats || {});
