@@ -3113,6 +3113,17 @@ if (SUPERVISED) console.log ('[' + new Date ().toLocaleString () + '] [bot] за
 const fsMod = require ('fs');
 const CONFIG_PATH = __dirname + '/config.json';
 
+const $dbWriteChain = new Map ();
+function dbQueued (key, fn)
+{
+    const prev = $dbWriteChain.get (key) || Promise.resolve ();
+    const job = prev.then (fn, fn);
+    const tail = job.catch (() => {});
+    $dbWriteChain.set (key, tail);
+    tail.then (() => { if ($dbWriteChain.get (key) === tail) $dbWriteChain.delete (key); });
+    return job;
+}
+
 async function db (server, namespace, id, value = undefined, item = undefined)
 {
     if (id === '!!!WIPE!!!')
@@ -3127,26 +3138,29 @@ async function db (server, namespace, id, value = undefined, item = undefined)
                 else
                     return await $db[server][namespace].set (id, value);
         else
-        {
-            let obj = await $db[server][namespace].get (id);
-            if (typeof obj !== 'object') obj = {};
-            if (value === undefined)
-                return obj[item];
-            else
-                if (value === null)
-                {
-                    delete obj[item];
-                    if (Object.keys(obj).length)
-                        return await $db[server][namespace].set (id, obj);
-                    else
-                        return await $db[server][namespace].delete (id);
-                }
+            // Чтение, правка и запись одного поля идут цепочкой по ключу: два одновременных
+            // вызова с разными полями больше не затирают друг друга.
+            return await dbQueued (server + ':' + namespace + ':' + id, async () =>
+            {
+                let obj = await $db[server][namespace].get (id);
+                if (!obj || typeof obj !== 'object') obj = {};
+                if (value === undefined)
+                    return obj[item];
                 else
-                {
-                    obj[item] = value;
-                    return await $db[server][namespace].set (id, obj);
-                }
-        }
+                    if (value === null)
+                    {
+                        delete obj[item];
+                        if (Object.keys(obj).length)
+                            return await $db[server][namespace].set (id, obj);
+                        else
+                            return await $db[server][namespace].delete (id);
+                    }
+                    else
+                    {
+                        obj[item] = value;
+                        return await $db[server][namespace].set (id, obj);
+                    }
+            });
 }
 
 // v2.276: закрытый сокет голоса при переподключении -- не поломка: только строка в лог, без файла сбоя.
@@ -5807,10 +5821,25 @@ async function commonChannelClear (server, newState)
 }
 
 const $voiceStateChains = new Map ();
+const VOICE_STATE_JOB_TIMEOUT_MS = 25000;
 function voiceStateEnqueue (key, fn)
 {
     const prev = $voiceStateChains.get (key) || Promise.resolve ();
-    const job = prev.then (fn);
+    // Событие голоса может застрять на сетевом вызове к Discord (сеть, обход DPI, шлюз).
+    // Жёсткий срок: зависшее событие не должно останавливать очередь этого человека навсегда.
+    const job = prev.then (() =>
+    {
+        let timer = null;
+        const work = Promise.resolve ().then (fn);
+        const guard = new Promise ((_r, rej) =>
+        {
+            timer = setTimeout (() => rej (new Error ('событие голоса не уложилось в ' +
+                Math.round (VOICE_STATE_JOB_TIMEOUT_MS / 1000) + ' с -- пропускаю, чтобы очередь не встала')),
+                VOICE_STATE_JOB_TIMEOUT_MS);
+            if (timer.unref) timer.unref ();
+        });
+        return Promise.race ([work, guard]).finally (() => clearTimeout (timer));
+    });
     const tail = job.catch (e => console.error ('[voiceStateUpdate] ' + oneLine ((e && e.message) || e)));
     $voiceStateChains.set (key, tail);
     tail.then (() => { if ($voiceStateChains.get (key) === tail) $voiceStateChains.delete (key); });
@@ -22319,6 +22348,7 @@ async function queueMsgRedraw (guildId, delayMs = 0)
     if (delayMs > 0) await new Promise (r => setTimeout (r, delayMs));
     for (const w of m.qMsgs.slice ())
     {
+        if (w && w.move) continue;   // открыто меню выбора трека -- не закрываю его обновлением
         try
         {
             const view = queueView (m, Math.max (1, Number (w.page) || 1), 0, w.ctx);
@@ -25023,9 +25053,13 @@ client.on ('interactionCreate', async (interaction) =>
             if (!srcId || srcId === '0') return queueMsgRedraw (guildId, 0).catch (() => {});
             if (!interaction.channel ||
                 typeof interaction.channel.messages.fetch !== 'function') return;
+            const wBefore = queueWatchOf (m, srcId);
+            if (wBefore && wBefore.move) return;   // у человека открыто меню выбора трека -- не сбрасываю
             const src = await interaction.channel.messages.fetch (srcId).catch (() => null);
             if (src && src.editable)
             {
+                const wNow = queueWatchOf (m, srcId);
+                if (wNow && wNow.move) return;
                 const openerId = (src.interaction && src.interaction.user) ? src.interaction.user.id : ctx.actorId;
                 const opener = (interaction.guild && interaction.guild.members)
                     ? interaction.guild.members.cache.get (openerId) : null;
@@ -25557,7 +25591,7 @@ client.on ('interactionCreate', async (interaction) =>
                         m.current = null;
                         m.playedMs = 0;
                         m.playingSince = null;
-                        m.player.stop (true);
+                        musicCutNow (server, m);
                     }
                     dropPreload (m);
                     startPreload (server);
